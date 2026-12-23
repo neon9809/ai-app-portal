@@ -114,4 +114,4 @@ for p in $([ "$PLATFORMS" = all ] && echo "x86 arm" || echo "$PLATFORMS"); do
   build_one "$p"
 done
 
-echo "⚠ 真机验证清单：安装（.fpk=tar.gz+内层app.tgz，格式已对齐官方 fnpack）→ 向导端口（wizard_port）→ 桌面图标新标签页打开 http://NAS:端口 → 启停/状态 → 初始管理员密码在数据目录 app.log（TRIM_PKGVAR）"
+echo "⚠ 真机验证清单：安装（.fpk=tar.gz+内层app.tgz，格式已对齐官方 fnpack）→ 飞牛桌面图标经统一网关 /app/ai-app-portal（app.sock）同源内嵌打开 → 局域网亦可直连 http://NAS:wizard_port → 启停/状态（停止后回收 app.sock）→ 初始管理员密码在数据目录 app.log（TRIM_PKGVAR）"

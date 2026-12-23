@@ -1,7 +1,7 @@
 appname=ai-app-portal
 version=__VERSION__
 display_name=AI应用门户
-desc=AI 能一句话生成能用的网页、小工具和 Python 脚本，但分享与使用一直是断的：微信打不开 HTML 文件，跑 Python 要开终端、装依赖，折腾一圈别人还是用不上。AI应用门户就是「agent 写完代码之后的下一站」——让 agent 携带 .neon-aap 打包规范（skill），按统一接口把成果直接发布上架：静态页面、JavaScript 小工具、Python 应用（可长驻服务）立刻获得访问地址、登录鉴权、统一主题与应用沙箱，他人点开链接即用，无需安装任何环境。<br><br>平台内置：应用卡片墙与路径反代网关（HTTP/WebSocket/SSE）、注册登录与 MFA 账号体系、LLM 统一网关（多上游、按账号计费）、Python 沙箱运行时、会员与 token 计费、自动 HTTPS。桌面图标直达管理面板；全部业务由门户自有端口与鉴权承载，内网直达，外网可经自带 ACME 证书或自有反代对外服务。
+desc=AI 能一句话生成能用的网页、小工具和 Python 脚本，但分享与使用一直是断的：微信打不开 HTML 文件，跑 Python 要开终端、装依赖，折腾一圈别人还是用不上。AI应用门户就是「agent 写完代码之后的下一站」——支持内置 MCP Server（/api/mcp）与 .neon-aap 应用规范，让编码 Agent 一键拉取门户能力并直推发布：静态页面、JavaScript 小工具、Python 应用（按调用 / 长驻服务）立刻获得访问地址、登录鉴权、统一主题、数据隔离沙箱与多版本快照回滚，他人点开链接即用，无需安装任何环境。<br><br>平台内置：应用卡片墙与路径反代网关（HTTP/WebSocket/SSE）、注册登录/MFA/无感渐进自动信任、LLM 统一网关（多上游、按账号计费）、Python 沙箱运行时、SQLite 在线热备、自动 HTTPS。<br><br>双入口协同：飞牛桌面图标直连统一网关（/app/ai-app-portal，经 app.sock 同源内嵌打开，不依赖开放额外端口）；同时保留向导可配的独立 TCP 端口（默认 8080），方便局域网同事、MCP 编码 Agent 或自带 ACME HTTPS 证书直接访问。全部业务鉴权均走门户自有账号体系。
 source=thirdparty
 platform=__PLATFORM__
 maintainer=neon9809
@@ -9,7 +9,7 @@ maintainer_url=https://github.com/neon9809
 distributor=neon9809
 distributor_url=https://github.com/neon9809
 install_dep_apps=python312
-os_min_version=1.1.3100
+os_min_version=1.2.1200
 checkport=false
 desktop_uidir=ui
 desktop_applaunchname=ai-app-portal.main

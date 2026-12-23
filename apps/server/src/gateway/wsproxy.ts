@@ -81,10 +81,12 @@ export function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer
 export function upgradeClientIp(req: IncomingMessage, trustProxy: boolean = config.trustProxy): string {
   const strip = (ip: string): string => ip.replace(/^::ffff:/, '');
   const socketIp = req.socket.remoteAddress ? strip(req.socket.remoteAddress) : '';
-  if (!trustProxy) return socketIp || 'unknown';
+  const viaSocket = Boolean((req as { viaGatewaySocket?: boolean }).viaGatewaySocket);
+  if (!trustProxy && !viaSocket) return socketIp || 'unknown';
   const xff = req.headers['x-forwarded-for'];
   const last = typeof xff === 'string' ? xff.split(',').map((s) => s.trim()).filter(Boolean).pop() : undefined;
-  return (last ? strip(last) : socketIp) || 'unknown';
+  const real = typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'].trim() : undefined;
+  return (last ? strip(last) : real ? strip(real) : socketIp) || 'unknown';
 }
 
 async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {

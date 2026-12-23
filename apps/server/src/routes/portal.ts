@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { sql } from 'drizzle-orm';
 import type { PortalBootstrap, RegistrationMode } from '@aap/shared';
+import { requestBase } from '../lib/gatewayPrefix.js';
 import { config } from '../config/index.js';
 import { getDb } from '../db/index.js';
 import { users } from '../db/schema.js';
@@ -50,7 +51,7 @@ portalRouter.get('/portal/chrome-context', (req, res) => {
     res.json({ user: null });
     return;
   }
-  const base = config.gatewayPrefix ?? '';
+  const base = requestBase(req);
   const tokenBalance = recomputeBalance(u.id);
   const recentApps = listApps()
     .filter((a) => a.enabled && isVisibleInPortal(a, u) && canAccess(a, u))

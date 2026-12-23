@@ -12,6 +12,7 @@ import { Router } from 'express';
 import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm';
 import { sanitizeNextPath, type PublicUser, type SessionInfo } from '@aap/shared';
 import { config } from '../config/index.js';
+import { requestBase } from '../lib/gatewayPrefix.js';
 import { getDb } from '../db/index.js';
 import { inviteCodes, localCredentials, registrations, users, userGroupMembers, verificationCodes } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
@@ -436,7 +437,7 @@ authRouter.post(
 authRouter.get(
   '/auth/recover',
   h(async (req, res) => {
-    const base = config.gatewayPrefix ?? '';
+    const base = requestBase(req);
     const safeNext = sanitizeNextPath(typeof req.query.next === 'string' ? req.query.next : null) ?? '/';
     const r = recoverSessionFromTrust(req, res);
     if (r.ok) {
@@ -559,16 +560,16 @@ authRouter.get('/auth/oidc/callback', h(async (req, res) => {
     if (row!.status === 'pending_approval') {
       // 待批准账号重复登录：不下发会话（会话装载器会即刻作废 pending 会话），干净回到待批提示
       audit(`oidc:${profile.subject}`, ip, 'user.oidc.pending_approval_retry', { userId: row!.id });
-      res.redirect(302, '/login?error=oidc_pending');
+      res.redirect(302, `${requestBase(req)}/login?error=oidc_pending`);
       return;
     }
     recordSuccess(ip, `oidc:${profile.subject}`);
     createSession(res, { id: row!.id }, { ip, userAgent: req.headers['user-agent'], authState: 'full', grantStepUp: true, req });
     audit(`oidc:${profile.subject}`, ip, 'oidc.login', { userId: row!.id });
-    const base = config.gatewayPrefix ?? '';
+    const base = requestBase(req);
     res.redirect(302, `${base}${profile.nextPath ?? '/'}`);
   } catch (err) {
-    const base = config.gatewayPrefix ?? '';
+    const base = requestBase(req);
     if (err instanceof HttpError) {
       res.redirect(302, `${base}/login?error=${encodeURIComponent(err.code)}`);
       return;

@@ -13,8 +13,17 @@ import { getSqlite } from '../db/index.js';
 import { getSettingInt, getSettingBool } from './settings.js';
 import { audit } from './audit.js';
 
-/** 提取客户端真实 IP（::ffff: 前缀剥离） */
+/** 提取客户端真实 IP（::ffff: 前缀剥离；经 fnOS 本地 Unix Socket 统一网关转发时信网关头） */
 export function getClientIp(req: Request): string {
+  if (req.viaGatewaySocket) {
+    const xff = String(req.headers['x-forwarded-for'] ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const real = String(req.headers['x-real-ip'] ?? '').trim();
+    const picked = xff[xff.length - 1] || real;
+    if (picked) return picked.replace(/^::ffff:/, '');
+  }
   return ((req.ip as string | undefined) || req.socket?.remoteAddress || '')
     .replace(/^::ffff:/, '') || 'unknown';
 }

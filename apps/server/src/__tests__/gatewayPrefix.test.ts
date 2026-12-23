@@ -15,29 +15,87 @@ import { createApp } from '../app.js';
 import { loadConfig } from '../config/index.js';
 import { closeDb, initDb } from '../db/index.js';
 import { seedSettings } from '../lib/settings.js';
-import { stripGatewayPrefix } from '../lib/gatewayPrefix.js';
+import { matchGatewayPrefix, rewriteSpaIndexHtml, stripGatewayPrefix } from '../lib/gatewayPrefix.js';
 import { idConflictsWithGatewayPrefix } from '../gateway/registry.js';
+import { cookiePath, isRequestSecure } from '../lib/session.js';
+import { getClientIp } from '../lib/security.js';
 
 const PREFIX = '/app/ai-app-portal';
 
-describe('stripGatewayPrefix 单元', () => {
+describe('stripGatewayPrefix / matchGatewayPrefix / rewriteSpaIndexHtml 单元', () => {
   it('无前缀配置时恒等', () => {
     expect(stripGatewayPrefix('/api/health', null)).toBe('/api/health');
     expect(stripGatewayPrefix(undefined, PREFIX)).toBeUndefined();
   });
 
-  it('精确段匹配并保留 query', () => {
+  it('精确段匹配并保留 query，裸入口标记 needsTrailingSlash', () => {
     expect(stripGatewayPrefix(PREFIX, PREFIX)).toBe('/');
     expect(stripGatewayPrefix(`${PREFIX}/`, PREFIX)).toBe('/');
     expect(stripGatewayPrefix(`${PREFIX}/api/health`, PREFIX)).toBe('/api/health');
     expect(stripGatewayPrefix(`${PREFIX}?x=1`, PREFIX)).toBe('/?x=1');
     expect(stripGatewayPrefix(`${PREFIX}/?x=1`, PREFIX)).toBe('/?x=1');
+
+    expect(matchGatewayPrefix(PREFIX, PREFIX)).toEqual({
+      stripped: '/',
+      matched: true,
+      needsTrailingSlash: true,
+      redirectLocation: `${PREFIX}/`,
+    });
+    expect(matchGatewayPrefix(`${PREFIX}?tab=1`, PREFIX)).toEqual({
+      stripped: '/?tab=1',
+      matched: true,
+      needsTrailingSlash: true,
+      redirectLocation: `${PREFIX}/?tab=1`,
+    });
+    expect(matchGatewayPrefix(`${PREFIX}/account`, PREFIX)).toEqual({
+      stripped: '/account',
+      matched: true,
+      needsTrailingSlash: false,
+    });
   });
 
   it('同前缀异段不吞（/prefix-evil）', () => {
     expect(stripGatewayPrefix(`${PREFIX}-evil/x`, PREFIX)).toBe(`${PREFIX}-evil/x`);
     expect(stripGatewayPrefix(`${PREFIX}abc`, PREFIX)).toBe(`${PREFIX}abc`);
     expect(stripGatewayPrefix('/other/path', PREFIX)).toBe('/other/path');
+  });
+
+  it('rewriteSpaIndexHtml 注入运行时 __AAP_BASE__ 并改写根绝对静态资源路径（不动 // 协议相对路径）', () => {
+    const raw =
+      '<!doctype html><html><head><script type="module" src="/assets/index.js"></script><link rel="stylesheet" href="/assets/app.css"><script src="//cdn.example/x.js"></script></head><body></body></html>';
+    const out = rewriteSpaIndexHtml(raw, PREFIX);
+    expect(out).toContain('<script>window.__AAP_BASE__="/app/ai-app-portal";</script>');
+    expect(out).toContain('src="/app/ai-app-portal/assets/index.js"');
+    expect(out).toContain('href="/app/ai-app-portal/assets/app.css"');
+    expect(out).toContain('src="//cdn.example/x.js"');
+    expect(rewriteSpaIndexHtml(raw, '')).toBe(raw);
+  });
+
+  it('经统一网关 Unix Socket 时按请求隔离 Cookie Path、解析 X-Forwarded-Proto 与客户端真实 IP', () => {
+    const sockReq = {
+      gatewayBase: PREFIX,
+      viaGatewaySocket: true,
+      secure: false,
+      protocol: 'http',
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-for': '10.0.0.5, 192.168.1.88' },
+      socket: { remoteAddress: undefined },
+    } as never;
+    const tcpReq = {
+      gatewayBase: '',
+      viaGatewaySocket: false,
+      secure: false,
+      protocol: 'http',
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-for': '1.2.3.4' },
+      ip: '192.168.1.10',
+      socket: { remoteAddress: '192.168.1.10' },
+    } as never;
+
+    expect(cookiePath(sockReq)).toBe(PREFIX);
+    expect(cookiePath(tcpReq)).toBe('/');
+    expect(isRequestSecure(sockReq)).toBe(true);
+    expect(isRequestSecure(tcpReq)).toBe(false);
+    expect(getClientIp(sockReq)).toBe('192.168.1.88');
+    expect(getClientIp(tcpReq)).toBe('192.168.1.10');
   });
 });
 
@@ -69,33 +127,53 @@ describe('idConflictsWithGatewayPrefix', () => {
   });
 });
 
-describe('统一网关集成（前缀剥离 + TCP/Unix Socket 双监听）', () => {
+describe('统一网关集成（双入口并存：Unix Socket 统一网关 + TCP 端口直连）', () => {
   let tcp: Server;
   let sock: Server;
   let socketPath: string;
   let tcpUrl: string;
   let tmpDir: string;
+  let fakeWebDist: string;
 
-  /** 与 server.ts 同构：入口层剥前缀 → Express；TCP 与 Socket 两个实例共享 handler */
+  /** 与 server.ts 同构：入口层匹配前缀、裸入口 302 补斜杠、标记 gatewayBase/viaGatewaySocket */
   function makeServers(): void {
-    const cfg = { ...loadConfig({ DATA_DIR: tmpDir } as unknown as NodeJS.ProcessEnv), webDist: null };
+    fakeWebDist = path.join(tmpDir, 'webdist');
+    fs.mkdirSync(fakeWebDist, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeWebDist, 'index.html'),
+      '<!doctype html><html><head><script type="module" src="/assets/main.js"></script></head><body><div id="root"></div></body></html>',
+      'utf8',
+    );
+    const cfg = { ...loadConfig({ DATA_DIR: tmpDir } as unknown as NodeJS.ProcessEnv), webDist: fakeWebDist };
     const app = createApp(cfg);
-    const requestHandler: http.RequestListener = (req, res) => {
-      req.url = stripGatewayPrefix(req.url, PREFIX);
-      app(req, res);
-    };
-    tcp = http.createServer(requestHandler);
-    sock = http.createServer(requestHandler);
+    const makeHandler =
+      (viaSocket: boolean): http.RequestListener =>
+      (req, res) => {
+        const m = matchGatewayPrefix(req.url, PREFIX);
+        if (m.needsTrailingSlash && m.redirectLocation && (req.method === 'GET' || req.method === 'HEAD')) {
+          res.statusCode = 302;
+          res.setHeader('Location', m.redirectLocation);
+          res.end();
+          return;
+        }
+        const ext = req as http.IncomingMessage & { gatewayBase?: string; viaGatewaySocket?: boolean };
+        ext.viaGatewaySocket = viaSocket;
+        ext.gatewayBase = m.matched || viaSocket ? PREFIX : '';
+        req.url = m.stripped;
+        app(req, res);
+      };
+    tcp = http.createServer(makeHandler(false));
+    sock = http.createServer(makeHandler(true));
     socketPath = path.join(tmpDir, 'app.sock');
     fs.rmSync(socketPath, { force: true });
   }
 
-  function get(opts: http.RequestOptions): Promise<{ status: number; body: string }> {
+  function get(opts: http.RequestOptions): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
     return new Promise((resolve, reject) => {
       const req = http.get(opts, (res) => {
         let body = '';
         res.on('data', (c) => (body += c));
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
       });
       req.on('error', reject);
     });
@@ -103,6 +181,11 @@ describe('统一网关集成（前缀剥离 + TCP/Unix Socket 双监听）', () 
 
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aap-gw-'));
+    const { config } = await import('../config/index.js');
+    const { _resetMasterKeyForTest, initMasterKey } = await import('../lib/cryptoSecrets.js');
+    (config as { dataDir: string }).dataDir = tmpDir;
+    _resetMasterKeyForTest();
+    initMasterKey(tmpDir);
     initDb({
       file: path.join(tmpDir, 't.db'),
       migrationsDir: path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '../../drizzle'),
@@ -111,6 +194,7 @@ describe('统一网关集成（前缀剥离 + TCP/Unix Socket 双监听）', () 
     makeServers();
     await new Promise<void>((r) => tcp.listen(0, '127.0.0.1', r));
     await new Promise<void>((r) => sock.listen(socketPath, r));
+    fs.chmodSync(socketPath, 0o666);
     tcpUrl = `http://127.0.0.1:${(tcp.address() as AddressInfo).port}`;
   });
 
@@ -129,9 +213,22 @@ describe('统一网关集成（前缀剥离 + TCP/Unix Socket 双监听）', () 
     expect(JSON.parse(res.body)).toMatchObject({ ok: true });
   });
 
-  it('带网关前缀的根路径返回 SPA 兜底（socket 通道，webDist=null 时 404 JSON/HTML 兜底）', async () => {
-    const res = await get({ socketPath, path: `${PREFIX}/` });
-    expect(res.status).toBeLessThan(500);
+  it('裸网关入口 /app/ai-app-portal 自动 302 补尾斜杠（socket 通道）', async () => {
+    const res = await get({ socketPath, path: PREFIX });
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(`${PREFIX}/`);
+  });
+
+  it('双入口 SPA 同一构建产物自适应：socket 注入 __AAP_BASE__ 与前缀资源，TCP 直连保持根路径', async () => {
+    const sockRes = await get({ socketPath, path: `${PREFIX}/` });
+    expect(sockRes.status).toBe(200);
+    expect(sockRes.body).toContain('window.__AAP_BASE__="/app/ai-app-portal"');
+    expect(sockRes.body).toContain('src="/app/ai-app-portal/assets/main.js"');
+
+    const tcpRes = await get({ hostname: '127.0.0.1', port: new URL(tcpUrl).port, path: '/' });
+    expect(tcpRes.status).toBe(200);
+    expect(tcpRes.body).not.toContain('__AAP_BASE__');
+    expect(tcpRes.body).toContain('src="/assets/main.js"');
   });
 
   it('TCP 通道根路径语义不变（无前缀直连仍可用）', async () => {
@@ -142,6 +239,7 @@ describe('统一网关集成（前缀剥离 + TCP/Unix Socket 双监听）', () 
 
   it('同前缀异段路径不被剥离（不命中 /api）', async () => {
     const res = await get({ socketPath, path: `${PREFIX}-evil/api/health` });
-    expect(res.status).not.toBe(200);
+    expect(res.status).toBe(404);
+    expect(res.body).not.toContain('"ok":true');
   });
 });

@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { eq } from 'drizzle-orm';
 import type { Request, Response } from 'express';
 import { config } from '../config/index.js';
+import { requestBase } from '../lib/gatewayPrefix.js';
 import { getDb } from '../db/index.js';
 import { users } from '../db/schema.js';
 import type { AppRow } from './registry.js';
@@ -359,8 +360,8 @@ export function stripRawPrefix(sub: string): string {
 }
 
 /** 沙箱外壳页：iframe sandbox 承载包内容，统一页面元素挂在外壳层（包代码不可触碰） */
-export function serveSandboxShell(res: Response, appId: string, sub: string): void {
-  const base = config.gatewayPrefix ?? '';
+export function serveSandboxShell(res: Response, appId: string, sub: string, baseOverride?: string): void {
+  const base = baseOverride !== undefined ? baseOverride : (config.gatewayPrefix ?? '');
   const enc = stripRawPrefix(sub)
     .split('/')
     .filter((s) => s.length > 0)
@@ -380,6 +381,7 @@ export function serveSandboxShell(res: Response, appId: string, sub: string): vo
 
 /** 托管应用请求处理（已过门禁与限流；sub 为 /app/<id>/ 之后的路径） */
 export function serveHtmlApp(req: Request, res: Response, app: AppRow, sub: string, noChrome = false): void {
+  const portalBase = requestBase(req);
   // raw 通道（noChrome）：顶层直达 raw URL 时包代码在门户源裸奔执行（P0）——
   // 输出前覆盖全局通用 CSP，用 sandbox 指令把顶层导航也关进 opaque origin
   if (noChrome) res.setHeader('Content-Security-Policy', RAW_SANDBOX_CSP);
@@ -411,7 +413,7 @@ export function serveHtmlApp(req: Request, res: Response, app: AppRow, sub: stri
     if (ext === '.html' || ext === '.htm') {
       // 托管 HTML 同样注入统一页面元素（沙箱 raw 通道不注入——chrome 在外壳层）
       const html = fs.readFileSync(abs, 'utf8');
-      res.send(noChrome ? html : injectChrome(html, app.id));
+      res.send(noChrome ? html : injectChrome(html, app.id, portalBase));
     } else {
       res.send(fs.readFileSync(abs));
     }
@@ -422,15 +424,15 @@ export function serveHtmlApp(req: Request, res: Response, app: AppRow, sub: stri
   const indexPath = path.join(root, 'index.html');
   if (fs.existsSync(indexPath)) {
     const html = fs.readFileSync(indexPath, 'utf8');
-    res.type('html').send(noChrome ? html : injectChrome(html, app.id));
+    res.type('html').send(noChrome ? html : injectChrome(html, app.id, portalBase));
     return;
   }
   res.status(404).type('html').send('Not Found');
 }
 
 /** 统一页面元素注入：右上角悬浮条（门户 / 切换应用 / 余额 / 个人中心 / 退出登录） */
-export function injectChrome(html: string, appId: string): string {
-  const base = config.gatewayPrefix ?? '';
+export function injectChrome(html: string, appId: string, baseOverride?: string): string {
+  const base = baseOverride !== undefined ? baseOverride : (config.gatewayPrefix ?? '');
   const tag = `<script src="${base}/portal-chrome.js" data-aap-app="${encodeURIComponent(appId)}" data-aap-base="${base}" defer></script>`;
   if (html.includes('/portal-chrome.js')) return html; // 幂等
   if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${tag}</body>`);

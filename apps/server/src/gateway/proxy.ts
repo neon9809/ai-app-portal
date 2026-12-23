@@ -16,6 +16,7 @@ import { Readable } from 'node:stream';
 import path from 'node:path';
 import express, { Router, type Request, type Response } from 'express';
 import { config } from '../config/index.js';
+import { requestBase } from '../lib/gatewayPrefix.js';
 import { canAccess, findApp, getUrlSecret, isSlug, type UrlSecret } from './registry.js';
 import { signIdentity } from './identity.js';
 import { allowRequest } from './limiter.js';
@@ -211,12 +212,13 @@ gatewayRouter.get('/app/:id', (req, res, next) => {
   // 那是入口请求（目录形态，<base> 依赖它），必须放行给反代路由
   if ((req.originalUrl ?? req.url).endsWith('/')) return next();
   // 裸 /app/<id> → 补斜杠（<base> 相对链接解析依赖目录形态）
-  res.redirect(301, `/app/${encodeURIComponent(String(req.params.id))}/`);
+  res.redirect(301, `${requestBase(req)}/app/${encodeURIComponent(String(req.params.id))}/`);
 });
 
 gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
   if (!config.proxyEnabled) return htmlError(res, 404, 'Not Found', '应用网关未启用');
 
+  const portalBase = requestBase(req);
   const id = String(req.params.id);
   // 与 WS 通道（wsproxy 正则）对齐：非法 id 不进 DB 查询，也不回显到错误页
   if (!isSlug(id)) return htmlError(res, 404, 'Not Found', '应用不存在');
@@ -237,16 +239,15 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
         req.headers['x-requested-with'] !== 'XMLHttpRequest' &&
         (!fetchDest || fetchDest === 'document' || fetchDest === 'iframe');
       if (isHtmlNav) {
-        const base = config.gatewayPrefix ?? '';
         const nextUrl = sanitizeNextPath(req.originalUrl ?? req.url) ?? `/app/${encodeURIComponent(id)}/`;
         if (getSettingBool('AUTO_TRUST_ENABLED', false)) {
-          res.redirect(302, `${base}/api/auth/recover?next=${encodeURIComponent(nextUrl)}`);
+          res.redirect(302, `${portalBase}/api/auth/recover?next=${encodeURIComponent(nextUrl)}`);
           return;
         }
-        res.redirect(302, `${base}/login?next=${encodeURIComponent(nextUrl)}`);
+        res.redirect(302, `${portalBase}/login?next=${encodeURIComponent(nextUrl)}`);
         return;
       }
-      return htmlError(res, 403, '需要登录', '应用「%%」需要登录后访问，<a href="/login">去登录</a>', app.name);
+      return htmlError(res, 403, '需要登录', `应用「%%」需要登录后访问，<a href="${portalBase}/login">去登录</a>`, app.name);
     }
     if (user.authState !== 'full') {
       return htmlError(res, 403, '需要完成验证', '请先完成多因子认证');
@@ -268,7 +269,7 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
     const sandboxed = needsIframeSandbox(app);
     // raw 判定与 staticApp.RAW_PREFIX_RE 同义（锚定段边界：raw/raw/… 命中，rawfoo 不命中）
     const inRaw = sandboxed && /^raw(?:\/|$)/.test(sub0);
-    if (sandboxed && !inRaw) return serveSandboxShell(res, app.id, sub0);
+    if (sandboxed && !inRaw) return serveSandboxShell(res, app.id, sub0, portalBase);
 
     if (app.kind === 'package' && app.runtimeMode === 'persistent') {
       // G2 persistent：拉起长驻沙箱并反代（纳入 B 域门禁/限流/审计）
@@ -310,7 +311,7 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
   if (!target) {
     return htmlError(res, 400, '非法路径', '路径包含非法段');
   }
-  const prefix = `/app/${encodeURIComponent(id)}`;
+  const prefix = `${portalBase}/app/${encodeURIComponent(id)}`;
 
   // passUser：注入签名身份头（未登录/未配置密钥时不注入）
   const identity = app.passUser && user ? signIdentity(user, app.id) : null;
@@ -359,14 +360,12 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
       const baseTag = `<base href="${prefix}/${dir}">`;
       // 猴补丁：a) 剥代理前缀让 history 路由匹配；b) 同源根绝对路径请求
       // （SPA 的后端 API、Next.js chunk 等）全部改写进代理前缀，但豁免门户自身悬浮条与鉴权路径
-      const portalBase = config.gatewayPrefix ?? '';
       const routeFix = `<script>(function(){
   try{
     var PREFIX=${JSON.stringify(prefix)};
     var BASE=${JSON.stringify(portalBase)};
     var isPortal=function(u){return u===BASE+"/portal-chrome.js"||u.indexOf(BASE+"/api/portal/chrome-context")===0||u.indexOf(BASE+"/api/auth/")===0;};
-    var m=location.pathname.match(/^\\/app\\/[^\\/]+/);
-    if(m){var p=location.pathname.slice(m[0].length)||"/";history.replaceState(history.state,"",p+location.search+location.hash);}
+    if(location.pathname.indexOf(PREFIX)===0){var p=location.pathname.slice(PREFIX.length)||"/";history.replaceState(history.state,"",p+location.search+location.hash);}
     var isAbs=function(u){return typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(PREFIX)!==0&&!isPortal(u);};
     var fix=function(u){return isAbs(u)?PREFIX+u:u;};
     var _open=XMLHttpRequest.prototype.open;
@@ -384,7 +383,7 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
         html = baseTag + routeFix + html;
       }
       // 统一页面元素（P3）：应用门户 / 个人中心 / 退出登录（幂等、失败静默）
-      html = injectChrome(html, id);
+      html = injectChrome(html, id, portalBase);
       return res.send(html);
     }
 
@@ -439,6 +438,7 @@ function proxyToSandbox(
   inRaw = false,
 ): void {
   touchPersistentByPort(port);
+  const portalBase = requestBase(req);
   // 沙箱跑的是用户上传代码（不可信）：与 upstream 反代同一张剥离表，
   // 会话 cookie / 凭据 / 自带身份头一律不下发沙箱；身份头仅由网关
   // 在 passUser 启用时重新签名注入（persistent 内 LLM 归因用）
@@ -458,13 +458,13 @@ function proxyToSandbox(
     '$1',
   );
   // 沙箱路由挂根路径（规范 §二 persistent 模板即 @app.route("/")）：剥掉
-  // /app/<id> 前缀再转发，前缀经 x-forwarded-prefix 交给包（拼绝对 URL 用）；
-  // 否则包作者要在自己的 mod.py 里逐个兼容挂载前缀
-  const prefix = `/app/${encodeURIComponent(appId)}`;
+  // 内部 /app/<id> 前缀再转发，对外前缀（含统一网关前缀）经 x-forwarded-prefix 交给包
+  const innerPrefix = `/app/${encodeURIComponent(appId)}`;
+  const extPrefix = `${portalBase}${innerPrefix}`;
   let pathAndQuery = rawStripped;
-  if (pathAndQuery === prefix) pathAndQuery = '/';
-  else if (pathAndQuery.startsWith(`${prefix}/`)) pathAndQuery = pathAndQuery.slice(prefix.length);
-  headers['x-forwarded-prefix'] = prefix;
+  if (pathAndQuery === innerPrefix) pathAndQuery = '/';
+  else if (pathAndQuery.startsWith(`${innerPrefix}/`)) pathAndQuery = pathAndQuery.slice(innerPrefix.length);
+  headers['x-forwarded-prefix'] = extPrefix;
   const up = http.request(
     { hostname: '127.0.0.1', port, path: pathAndQuery, method: req.method, headers },
     (upRes) => {
@@ -474,9 +474,9 @@ function proxyToSandbox(
       for (const [key, value] of Object.entries(upRes.headers)) {
         if (value === undefined) continue;
         if (RESP_STRIP.has(key.toLowerCase())) continue;
-        // 沙箱按根路径产生的站内相对 Location 重写回挂载前缀（镜像路径剥离）
+        // 沙箱按根路径产生的站内相对 Location 重写回对外挂载前缀（镜像路径剥离）
         if (key.toLowerCase() === 'location' && typeof value === 'string' && value.startsWith('/')) {
-          res.setHeader(key, prefix + value);
+          res.setHeader(key, extPrefix + value);
           continue;
         }
         if (Array.isArray(value)) res.setHeader(key, value);
@@ -500,7 +500,7 @@ function proxyToSandbox(
         });
         upRes.on('end', () => {
           const html = Buffer.concat(chunks).toString('utf8');
-          const injected = overflow ? html : injectChrome(html, appId);
+          const injected = overflow ? html : injectChrome(html, appId, portalBase);
           res.setHeader('content-length', String(Buffer.byteLength(injected)));
           res.end(injected);
         });

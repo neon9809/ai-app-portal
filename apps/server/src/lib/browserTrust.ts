@@ -29,14 +29,17 @@ import { disconnectSessionsSockets } from '../gateway/wsproxy.js';
 const DAY_MS = 86_400_000;
 const CONCURRENT_GRACE_MS = 15_000;
 
-export function trustCookiePath(): string {
-  const base = cookiePath();
+export function trustCookiePath(req?: Pick<Request, 'gatewayBase'> | null): string {
+  const base = cookiePath(req);
   return base === '/' ? '/api/auth' : `${base.replace(/\/+$/, '')}/api/auth`;
 }
 
-export function clearTrustCookie(req: Pick<Request, 'secure' | 'protocol'> | null | undefined, res: Response): void {
+export function clearTrustCookie(
+  req: Pick<Request, 'secure' | 'protocol' | 'gatewayBase' | 'viaGatewaySocket' | 'headers'> | null | undefined,
+  res: Response,
+): void {
   const opts: { path: string; httpOnly: true; sameSite: 'lax'; secure?: true } = {
-    path: trustCookiePath(),
+    path: trustCookiePath(req),
     httpOnly: true,
     sameSite: 'lax',
   };
@@ -45,13 +48,13 @@ export function clearTrustCookie(req: Pick<Request, 'secure' | 'protocol'> | nul
 }
 
 function setTrustCookie(
-  req: Pick<Request, 'secure' | 'protocol'> | null | undefined,
+  req: Pick<Request, 'secure' | 'protocol' | 'gatewayBase' | 'viaGatewaySocket' | 'headers'> | null | undefined,
   res: Response,
   token: string,
   maxAgeMs: number,
 ): void {
   const opts: { path: string; httpOnly: true; sameSite: 'lax'; maxAge: number; secure?: true } = {
-    path: trustCookiePath(),
+    path: trustCookiePath(req),
     httpOnly: true,
     sameSite: 'lax',
     maxAge: Math.max(1000, maxAgeMs),

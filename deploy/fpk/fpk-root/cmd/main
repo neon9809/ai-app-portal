@@ -51,10 +51,15 @@ start_app() {
   cd "$APP_DIR" || exit 1
   mkdir -p "$TRIM_PKGVAR"
   # setsid 独立进程组：stop 时整组回收（node 及其沙箱 python 子进程）
-  # wizard_port：安装/配置向导收集的服务端口（对外主入口；默认 8080）
+  # 双入口并存：
+  #   1. 飞牛统一网关：SOCKET_PATH=${TRIM_APPDEST}/app.sock + GATEWAY_PREFIX=/app/ai-app-portal
+  #      （桌面图标经 fnOS 统一网关同源 iframe 打开，Cookie 自动隔离在 /app/ai-app-portal）
+  #   2. 独立 TCP 端口：PORT=${wizard_port:-8080}（局域网直连 / MCP 编码 Agent / ACME HTTPS）
   # wizard_admin_password：安装向导自设的初始管理员密码；留空时服务端随机生成
   #   并写数据目录 admin-credentials.txt（两种方式首次登录均强制改密+绑 MFA）
   PORT="${wizard_port:-8080}" DATA_DIR="$TRIM_PKGVAR" PYTHON_BIN="$PYTHON_BIN" NODE_ENV=production \
+    GATEWAY_PREFIX="/app/ai-app-portal" \
+    SOCKET_PATH="${TRIM_APPDEST}/app.sock" \
     ADMIN_INITIAL_PASSWORD="${wizard_admin_password:-}" \
     AAP_OFFICIAL_SIGN_PUBKEY="${AAP_OFFICIAL_SIGN_PUBKEY:-TZxb0LoJihvn7d0c+9D6dVY3BgbhpCUAjZiWgMw7AnE=}" \
     AAP_OFFICIAL_SIGNER_NAME="${AAP_OFFICIAL_SIGNER_NAME:-neon9809}" \
@@ -64,7 +69,10 @@ start_app() {
 
 stop_app() {
   log_msg "Stopping $APP_NAME"
-  status_app || return 0
+  if ! status_app; then
+    rm -f "${TRIM_APPDEST}/app.sock"
+    return 0
+  fi
   local pid
   pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
   # 先按进程组 TERM（含沙箱 python 子进程），失败退回单进程
@@ -77,7 +85,7 @@ stop_app() {
   if check_process "$pid"; then
     kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   fi
-  rm -f "$PID_FILE"
+  rm -f "$PID_FILE" "${TRIM_APPDEST}/app.sock"
 }
 
 case "${1:-}" in

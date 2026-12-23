@@ -22,6 +22,7 @@ import express, { Router, type Request, type Response, type NextFunction } from 
 import { eq, desc } from 'drizzle-orm';
 import { AAP_VERSION } from '@aap/shared';
 import { config } from '../config/index.js';
+import { requestBase } from '../lib/gatewayPrefix.js';
 import { getDb } from '../db/index.js';
 import { appReleases, apps } from '../db/schema.js';
 import { resolveUserPat, type ResolvedPat } from '../lib/pat.js';
@@ -101,9 +102,13 @@ function requirePatAuth(req: Request, res: Response, next: NextFunction): void {
 }
 
 function portalOrigin(req: Request): string {
-  const proto = req.secure || (config.trustProxy && req.protocol === 'https') ? 'https' : 'http';
+  const xfProto = req.viaGatewaySocket
+    ? String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim().toLowerCase()
+    : '';
+  const proto =
+    req.secure || xfProto === 'https' || (config.trustProxy && req.protocol === 'https') ? 'https' : 'http';
   const host = req.headers.host || `127.0.0.1:${config.port}`;
-  return `${proto}://${host}${config.gatewayPrefix || ''}`;
+  return `${proto}://${host}${requestBase(req)}`;
 }
 
 function buildPortalCapabilities() {

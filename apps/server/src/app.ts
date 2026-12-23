@@ -14,6 +14,7 @@ import './types.js';
 import { applySecurityHeaders } from './lib/securityHeaders.js';
 import { getClientIp } from './lib/security.js';
 import { sessionMiddleware, forceFlowGate } from './lib/session.js';
+import { requestBase, rewriteSpaIndexHtml } from './lib/gatewayPrefix.js';
 import { csrfOriginCheck } from './lib/csrf.js';
 import { healthRouter } from './routes/health.js';
 import { portalRouter } from './routes/portal.js';
@@ -153,9 +154,16 @@ export function createApp(cfg: AapConfig = config): Express {
   // 生产托管前端构建产物 + SPA 兜底（目录不存在则跳过——开发时由 Vite 提供）
   const webIndex = cfg.webDist ? path.join(cfg.webDist, 'index.html') : null;
   if (cfg.webDist && webIndex && fs.existsSync(webIndex)) {
+    const rawIndexHtml = fs.readFileSync(webIndex, 'utf8');
     app.use(express.static(cfg.webDist, { index: false }));
-    app.get('*', (_req, res) => {
-      res.sendFile(webIndex);
+    app.get('*', (req, res) => {
+      const base = requestBase(req);
+      if (!base) {
+        res.sendFile(webIndex);
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('text/html; charset=utf-8').send(rewriteSpaIndexHtml(rawIndexHtml, base));
     });
   }
 

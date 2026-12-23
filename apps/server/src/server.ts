@@ -14,7 +14,7 @@ import { startBillingLoop, stopBillingLoop } from './lib/billing.js';
 import { handleUpgrade } from './gateway/wsproxy.js';
 import * as tls from './gateway/tls.js';
 import { stopAllPersistent } from './lib/sandbox.js';
-import { stripGatewayPrefix } from './lib/gatewayPrefix.js';
+import { matchGatewayPrefix } from './lib/gatewayPrefix.js';
 import { ensureInitialAdmin, seedOfficialSigningKey } from './lib/bootstrap.js';
 import { initMasterKey } from './lib/cryptoSecrets.js';
 import { migrateLegacyAppSites } from './lib/appReleases.js';
@@ -37,24 +37,42 @@ async function main(): Promise<void> {
   startBillingLoop();
 
   const app = createApp();
-  // FPK 统一网关（GATEWAY_PREFIX + SOCKET_PATH，见 deploy/fpk）：在 Express 之前
-  // 剥掉 /app/<appname> 前缀，内部保持根路径语义；HTTP 与 WS upgrade 同一处理。
-  // TCP 与 Unix Socket 是两个 http.Server 实例（Node 单个 server 不能二次 listen），
-  // 共享同一套 handler，未配置 socket 时行为与端口形态完全一致。
-  const strip = (req: IncomingMessage): void => {
-    req.url = stripGatewayPrefix(req.url, config.gatewayPrefix);
-  };
-  const requestHandler = (req: IncomingMessage, res: http.ServerResponse): void => {
-    strip(req);
-    app(req, res);
-  };
-  const upgradeHandler = (req: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer): void => {
-    strip(req);
-    handleUpgrade(req, socket, head);
-  };
-  const server = http.createServer(requestHandler);
+  // FPK 统一网关（GATEWAY_PREFIX + SOCKET_PATH，见 deploy/fpk）：
+  //  - Unix Socket（app.sock）与 TCP 端口共享同一套 Express app，实现双入口同时可用；
+  //  - 命中 GATEWAY_PREFIX 时剥离前缀并标记 req.gatewayBase = GATEWAY_PREFIX，
+  //    裸入口（/app/ai-app-portal）302 补齐尾斜杠（对齐 fnOS 统一网关注册要求）；
+  //  - 直连 TCP 端口根路径访问时 req.gatewayBase = ''，不影响原有行为。
+  const makeRequestHandler =
+    (viaSocket: boolean) =>
+    (req: IncomingMessage, res: http.ServerResponse): void => {
+      const m = matchGatewayPrefix(req.url, config.gatewayPrefix);
+      if (m.needsTrailingSlash && m.redirectLocation && (req.method === 'GET' || req.method === 'HEAD')) {
+        res.statusCode = 302;
+        res.setHeader('Location', m.redirectLocation);
+        res.setHeader('Content-Length', '0');
+        res.end();
+        return;
+      }
+      const extReq = req as IncomingMessage & { gatewayBase?: string; viaGatewaySocket?: boolean };
+      extReq.viaGatewaySocket = viaSocket;
+      extReq.gatewayBase = m.matched ? (config.gatewayPrefix ?? '') : viaSocket ? (config.gatewayPrefix ?? '') : '';
+      req.url = m.stripped;
+      app(req, res);
+    };
+  const makeUpgradeHandler =
+    (viaSocket: boolean) =>
+    (req: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer): void => {
+      const m = matchGatewayPrefix(req.url, config.gatewayPrefix);
+      const extReq = req as IncomingMessage & { gatewayBase?: string; viaGatewaySocket?: boolean };
+      extReq.viaGatewaySocket = viaSocket;
+      extReq.gatewayBase = m.matched ? (config.gatewayPrefix ?? '') : viaSocket ? (config.gatewayPrefix ?? '') : '';
+      req.url = m.stripped;
+      handleUpgrade(req, socket, head);
+    };
+
+  const server = http.createServer(makeRequestHandler(false));
   // WebSocket（B2）：HTTP 侧升级通道；HTTPS server 复用同一 handler
-  server.on('upgrade', upgradeHandler);
+  server.on('upgrade', makeUpgradeHandler(false));
   // HTTPS（B3）：注入 app 与 upgrade 处理器，恢复已存证书 / 启动续期循环
   tls.init(app, handleUpgrade);
   tls.restore();
@@ -69,10 +87,19 @@ async function main(): Promise<void> {
   let socketServer: http.Server | null = null;
   if (config.socketPath) {
     fs.rmSync(config.socketPath, { force: true }); // 残留 socket 清理（cmd/main stop 已删，双保险）
-    socketServer = http.createServer(requestHandler);
-    socketServer.on('upgrade', upgradeHandler);
+    socketServer = http.createServer(makeRequestHandler(true));
+    socketServer.on('upgrade', makeUpgradeHandler(true));
     socketServer.listen(config.socketPath, () => {
-      console.log(`[aap] gateway socket listening on ${config.socketPath}`);
+      // 放开至 0666 供宿主机异用户运行的 fnOS 统一网关进程连接（与官方文档及 cf-dns-select 一致）；
+      // 本服务完全不消费 X-Trim-* 身份头，所有业务鉴权均走门户自有登录/MFA 体系，本机连接无法冒充。
+      try {
+        fs.chmodSync(config.socketPath!, 0o666);
+      } catch {
+        /* ignore */
+      }
+      console.log(
+        `[aap] gateway socket listening on ${config.socketPath} (prefix ${config.gatewayPrefix ?? '/'})`,
+      );
     });
   }
 

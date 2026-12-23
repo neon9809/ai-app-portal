@@ -13,6 +13,7 @@ import { config } from '../config/index.js';
 import { getSqlite } from '../db/index.js';
 import { sha256Hex } from './passwords.js';
 import { getSettingInt } from './settings.js';
+import { requestBase } from './gatewayPrefix.js';
 import { disconnectSessionSockets, disconnectSessionsSockets } from '../gateway/wsproxy.js';
 import type { SessionUser } from '../types.js';
 
@@ -33,12 +34,23 @@ export function sessionTtlSec(): number {
   return getSettingInt('SESSION_TTL', 86400);
 }
 
-export function cookiePath(): string {
-  return config.gatewayPrefix || '/';
+type CookieReq = Pick<Request, 'secure' | 'protocol' | 'gatewayBase' | 'viaGatewaySocket' | 'headers'>;
+
+export function cookiePath(req?: Pick<Request, 'gatewayBase'> | null): string {
+  return requestBase(req) || '/';
 }
 
-export function isRequestSecure(req?: Pick<Request, 'secure' | 'protocol'> | null): boolean {
-  return Boolean(secureCookieOverride) || Boolean(req?.secure) || Boolean(config.trustProxy && req?.protocol === 'https');
+export function isRequestSecure(req?: Partial<CookieReq> | null): boolean {
+  if (Boolean(secureCookieOverride) || Boolean(req?.secure)) return true;
+  if (config.trustProxy && req?.protocol === 'https') return true;
+  if (req?.viaGatewaySocket) {
+    const xfProto = String(req.headers?.['x-forwarded-proto'] ?? '')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase();
+    if (xfProto === 'https') return true;
+  }
+  return false;
 }
 
 export interface CookieOpts {
@@ -49,12 +61,12 @@ export interface CookieOpts {
   secure?: true;
 }
 
-export function cookieOptions(req?: Pick<Request, 'secure' | 'protocol'> | null, ttlSec?: number): CookieOpts {
+export function cookieOptions(req?: Partial<CookieReq> | null, ttlSec?: number): CookieOpts {
   const opts: CookieOpts = {
     httpOnly: true,
     sameSite: 'lax',
     maxAge: (ttlSec ?? sessionTtlSec()) * 1000,
-    path: cookiePath(),
+    path: cookiePath(req),
   };
   if (isRequestSecure(req)) opts.secure = true;
   return opts;
@@ -287,7 +299,7 @@ export function destroySession(req: Request, res: Response): void {
     const th = hashToken(trustToken);
     getSqlite().prepare('DELETE FROM browser_trusts WHERE token_hash = ? OR prev_token_hash = ?').run(th, th);
   }
-  const base = cookiePath();
+  const base = cookiePath(req);
   const clearSid: { path: string; httpOnly: true; sameSite: 'lax'; secure?: true } = {
     path: base,
     httpOnly: true,

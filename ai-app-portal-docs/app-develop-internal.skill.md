@@ -100,7 +100,7 @@ office-tool 后台丑且交互差是已知痛点；新面板七条要求：① �
 
 ## 八、FPK 要点（文档镜像：github.com/ckcoding/fnnas-docs，每晚同步官方）
 
-统一网关（gatewayPrefix `/app/{appname}` + gatewaySocket Unix socket，NAS 登录态校验后转发附用户 Header，支持 WS）；依赖声明 `install_dep_apps`（database/cache/redis/minio，右到左安装）；运行时包 python312/nodejs_v22/java-21（`/var/apps/<rt>/target/bin` 加 PATH）；TRIM_* 环境变量族（TRIM_APPDEST/TRIM_PKGVAR 等）。**本包采用原生形态 + 端口主入口（2026-09 定稿，官方 fnpack 必检清单全过）**：manifest（INI 无扩展名，省略 service_port + checkport=false）+ config/{privilege,resource} + cmd/ 九脚本 + wizard/（wizard_port 端口）+ ICON.PNG/ICON_256.PNG（64/256）；载荷 = deploy/native 自包含包；入口 = 桌面图标 type=url 端口快捷方式（不经统一网关）；服务端 GATEWAY_PREFIX/SOCKET_PATH 前缀与 socket 能力保留休眠（`apps/server/src/lib/gatewayPrefix.ts`）；细节与取舍见 `deploy/fpk/README.md`。
+统一网关（gatewayPrefix `/app/ai-app-portal` + gatewaySocket `app.sock` 0666，fnOS 桌面同源 `iframe` 内嵌打开，天然兼容 `frame-ancestors 'self'`，Cookie 隔离在 `/app/ai-app-portal`，裸入口自动 302 补尾斜杠，服务端运行时向 SPA `index.html` 注入 `window.__AAP_BASE__` 并从网关头解析客户端 IP/HTTPS）；同时保留独立 TCP 端口（`wizard_port` 默认 8080）双入口并存（局域网/MCP/ACME 直连）；全部业务鉴权走门户自有账号体系（不消费 `X-Trim-*` 身份头）。载荷 = `deploy/native` 自包含包（`install_dep_apps=python312`，`os_min_version=1.2.1200`）；细节见 `deploy/fpk/README.md`。
 
 ## 九、沙箱日志收口与调试沙箱（平台侧约定，v2.1 新增；与 app-develop 规范 v0.2 §3.5/§3.6/§七 配套）
 

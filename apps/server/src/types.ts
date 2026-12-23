@@ -39,6 +39,10 @@ declare global {
       user?: SessionUser | null;
       userRoles?: string[];
       clientIp?: string;
+      /** 本次请求命中的统一网关前缀（如 /app/ai-app-portal）；直连端口访问时为空串 '' */
+      gatewayBase?: string;
+      /** 本次请求是否经由 fnOS 统一网关 Unix Socket（app.sock）到达 */
+      viaGatewaySocket?: boolean;
     }
   }
 }

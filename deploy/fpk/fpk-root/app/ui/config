@@ -3,11 +3,21 @@
     "ai-app-portal.main": {
       "title": "AI应用门户",
       "icon": "images/icon_{0}.png",
-      "type": "url",
-      "protocol": "http",
-      "port": "${wizard_port}",
-      "url": "/",
-      "allUsers": true
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/ai-app-portal",
+      "gatewaySocket": "app.sock",
+      "url": "/app/ai-app-portal",
+      "allUsers": true,
+      "control": {
+        "accessPerm": "readonly"
+      },
+      "feature": {
+        "app": {
+          "navigationBarTextStyle": "auto",
+          "desktopMode": "true"
+        }
+      }
     }
   }
 }
