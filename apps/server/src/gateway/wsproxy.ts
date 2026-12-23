@@ -15,6 +15,7 @@ import { allowRequest } from './limiter.js';
 import { loadSessionByToken } from '../lib/session.js';
 import { ensurePersistent, touchByPort } from '../lib/sandbox.js';
 import { manifestEntry } from './proxy.js';
+import { getSqlite } from '../db/index.js';
 import { config } from '../config/index.js';
 import type { SessionUser } from '../types.js';
 
@@ -231,10 +232,27 @@ async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Prom
       upSocket.destroy();
       socket.destroy();
     };
-    upSocket.on('error', kill);
-    socket.on('error', kill);
-    upSocket.on('close', () => socket.destroy());
-    socket.on('close', () => upSocket.destroy());
+    const sid = user?.sessionId;
+    if (sid) registerSessionSocket(sid, socket, kill);
+    const cleanup = (): void => {
+      if (sid) unregisterSessionSocket(sid, socket);
+    };
+    upSocket.on('error', () => {
+      cleanup();
+      kill();
+    });
+    socket.on('error', () => {
+      cleanup();
+      kill();
+    });
+    upSocket.on('close', () => {
+      cleanup();
+      socket.destroy();
+    });
+    socket.on('close', () => {
+      cleanup();
+      upSocket.destroy();
+    });
   });
 
   // 上游拒绝升级（返回普通 HTTP 响应）
@@ -258,3 +276,88 @@ async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Prom
   upReq.end();
   void IDENTITY_TTL_MS;
 }
+
+// ---------- 按会话实时断连与周期复核 ----------
+
+const activeWsBySession = new Map<string, Map<Duplex, () => void>>();
+let wsSweepTimer: NodeJS.Timeout | null = null;
+
+function ensureWsSweepTimer(): void {
+  if (wsSweepTimer) return;
+  wsSweepTimer = setInterval(() => {
+    sweepExpiredWsSessions();
+  }, 60_000);
+  wsSweepTimer.unref?.();
+}
+
+function registerSessionSocket(sessionHash: string, socket: Duplex, kill: () => void): void {
+  let set = activeWsBySession.get(sessionHash);
+  if (!set) {
+    set = new Map();
+    activeWsBySession.set(sessionHash, set);
+  }
+  set.set(socket, kill);
+  ensureWsSweepTimer();
+}
+
+function unregisterSessionSocket(sessionHash: string, socket: Duplex): void {
+  const set = activeWsBySession.get(sessionHash);
+  if (!set) return;
+  set.delete(socket);
+  if (set.size === 0) activeWsBySession.delete(sessionHash);
+}
+
+/** 立即销毁指定会话名下所有存活的 WebSocket 双工管道 */
+export function disconnectSessionSockets(sessionHash: string): number {
+  const set = activeWsBySession.get(sessionHash);
+  if (!set || set.size === 0) return 0;
+  activeWsBySession.delete(sessionHash);
+  let count = 0;
+  for (const [, kill] of set) {
+    try {
+      kill();
+    } catch {
+      /* ignore */
+    }
+    count++;
+  }
+  return count;
+}
+
+/** 批量销毁多个会话名下的全部 WebSocket 双工管道 */
+export function disconnectSessionsSockets(sessionHashes: string[]): number {
+  let total = 0;
+  for (const h of sessionHashes) {
+    total += disconnectSessionSockets(h);
+  }
+  return total;
+}
+
+/** 周期复核存活长连接的会话是否已被吊销或过期 */
+export function sweepExpiredWsSessions(now = Date.now()): number {
+  if (activeWsBySession.size === 0) return 0;
+  let closed = 0;
+  try {
+    const s = getSqlite();
+    const stmt = s.prepare(
+      `SELECT s.expires_at, u.status FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
+    );
+    for (const sid of [...activeWsBySession.keys()]) {
+      const row = stmt.get(sid) as { expires_at: number; status: string } | undefined;
+      if (!row || row.expires_at <= now || row.status === 'disabled' || row.status === 'pending_approval') {
+        closed += disconnectSessionSockets(sid);
+      }
+    }
+  } catch {
+    /* DB 未初始化或已关闭时跳过 */
+  }
+  return closed;
+}
+
+export function activeWsSessionCount(sessionHash?: string): number {
+  if (sessionHash) return activeWsBySession.get(sessionHash)?.size ?? 0;
+  let total = 0;
+  for (const set of activeWsBySession.values()) total += set.size;
+  return total;
+}
+

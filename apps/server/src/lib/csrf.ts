@@ -10,6 +10,8 @@ const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 export const csrfOriginCheck: RequestHandler = (req, res, next) => {
   if (!WRITE_METHODS.has(req.method)) return next();
+  // /api/mcp 仅接受 Authorization: Bearer aap_pat_*，不消费 Cookie，天然免疫浏览器 CSRF
+  if (req.path === '/mcp' || req.path.startsWith('/mcp/')) return next();
   const origin = req.headers.origin;
   const host = req.headers.host;
   if (!origin || !host) return next(); // 非浏览器客户端

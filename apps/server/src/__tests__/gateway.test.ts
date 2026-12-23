@@ -281,8 +281,8 @@ describe('PUT 应用受众 ACL（回归：PUT 曾不写 ACL，restricted 收窄�
     const cookie = cookieOf(login);
     const freeId = getDb().select().from(users).where(eq(users.username, 'freeuser')).get()!.id;
 
-    // 初始：restricted + 空 ACL = 全体登录用户可见
-    await createAppViaAdmin({ id: 'aclput', name: 'ACL-PUT', upstream: `http://127.0.0.1:${upPort}`, visibility: 'restricted' });
+    // 初始：login = 全体登录用户可见（空 restricted 已收紧为 400 ACL_EMPTY）
+    await createAppViaAdmin({ id: 'aclput', name: 'ACL-PUT', upstream: `http://127.0.0.1:${upPort}`, visibility: 'login' });
     expect((await fetch(`${base}/app/aclput/`, { headers: { cookie } })).status).toBe(200);
 
     const putAcl = (json: Record<string, unknown>): Promise<Response> =>
@@ -292,8 +292,13 @@ describe('PUT 应用受众 ACL（回归：PUT 曾不写 ACL，restricted 收窄�
         body: JSON.stringify(json),
       });
 
-    // PUT 收窄：仅放行 freeuser 不在的分组 → ACL 落库且访问判定立即收窄
-    expect((await putAcl({ allowedGroupIds: [999999] })).status).toBe(200);
+    // 空 ACL 切 restricted → 400 ACL_EMPTY
+    const emptyRes = await putAcl({ visibility: 'restricted' });
+    expect(emptyRes.status).toBe(400);
+    expect(((await emptyRes.json()) as { error: { code: string } }).error.code).toBe('ACL_EMPTY');
+
+    // PUT 收窄：切 restricted + 仅放行 freeuser 不在的分组 → ACL 落库且访问判定立即收窄
+    expect((await putAcl({ visibility: 'restricted', allowedGroupIds: [999999] })).status).toBe(200);
     expect(getAcl('aclput').allowGroupIds).toEqual([999999]);
     expect(getAcl('aclput').allowUserIds).toEqual([]); // 未提交的一侧保留（创建时为空）
     expect((await fetch(`${base}/app/aclput/`, { headers: { cookie } })).status).toBe(403);

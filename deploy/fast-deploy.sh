@@ -56,7 +56,7 @@ docker cp "$REMOTE_DIR/apps/server/dist/."           "$CONTAINER:/out/dist/"
 docker cp "$REMOTE_DIR/apps/web/dist/."              "$CONTAINER:/out/public/"
 docker cp "$REMOTE_DIR/packages/aap-sdk/."           "$CONTAINER:/out/aap-sdk/"
 docker cp "$REMOTE_DIR/apps/server/drizzle/."        "$CONTAINER:/out/drizzle/"
-docker cp "$REMOTE_DIR/ai-app-portal-docs/app-develop.skill-v0.2.md"     "$CONTAINER:/out/assets/app-develop.skill-v0.2.md"
+docker cp "$REMOTE_DIR/ai-app-portal-docs/app-develop.skill-v0.3.md"     "$CONTAINER:/out/assets/app-develop.skill-v0.3.md"
 docker cp "$REMOTE_DIR/ai-app-portal-docs/app-develop-internal.skill.md" "$CONTAINER:/out/assets/app-develop-internal.skill.md"
 docker cp "$REMOTE_DIR/README.md"                    "$CONTAINER:/out/assets/README.md"
 docker restart "$CONTAINER" >/dev/null

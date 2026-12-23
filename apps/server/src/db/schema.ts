@@ -89,6 +89,8 @@ export const sessions = sqliteTable(
     expiresAt: integer('expires_at').notNull(),
     ip: text('ip'),
     userAgent: text('user_agent'),
+    /** 关联的浏览器自动信任记录 id（可空，便于联动吊销与设备聚合展示） */
+    trustId: integer('trust_id'),
   },
   (t) => [index('sessions_user_idx').on(t.userId)],
 );
@@ -448,6 +450,7 @@ export const oidcStates = sqliteTable('oidc_states', {
   nonce: text('nonce').notNull(),
   codeVerifier: text('code_verifier').notNull(),
   ip: text('ip'),
+  nextPath: text('next_path'),
   createdAt: integer('created_at').notNull(),
   expiresAt: integer('expires_at').notNull(),
 });
@@ -528,3 +531,83 @@ export const appRuns = sqliteTable(
   },
   (t) => [index('app_runs_app_idx').on(t.appId, t.ts)],
 );
+
+// ---------- 无感渐进式自动信任（browser_trusts） ----------
+
+/** 浏览器渐进式自动信任：仅存恢复凭据 SHA-256，支持 15s 并发轮换宽限期防多标签互踢 */
+export const browserTrusts = sqliteTable(
+  'browser_trusts',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    tokenHash: text('token_hash').notNull().unique(),
+    prevTokenHash: text('prev_token_hash'),
+    rotatedAt: integer('rotated_at'),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    /** JSON number[]：最近 14 天内的交互登录时间戳链，内部推算信任档位 */
+    verifyHistoryJson: text('verify_history_json').notNull().default('[]'),
+    /** 当前信任档位（1 / 2 / 3） */
+    tier: integer('tier').notNull().default(1),
+    createdAt: integer('created_at').notNull(),
+    lastUsedAt: integer('last_used_at').notNull(),
+    idleExpiresAt: integer('idle_expires_at').notNull(),
+    maxExpiresAt: integer('max_expires_at').notNull(),
+    userAgent: text('user_agent'),
+    ip: text('ip'),
+  },
+  (t) => [
+    index('browser_trusts_user_idx').on(t.userId),
+    index('browser_trusts_prev_token_idx').on(t.prevTokenHash),
+  ],
+);
+
+// ---------- 应用多版本快照（app_releases） ----------
+
+/** .neon-aap / 托管应用版本快照表：配合 data/appdata 与 data/appsites/<id>/releases 物理隔离 */
+export const appReleases = sqliteTable(
+  'app_releases',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    appId: text('app_id')
+      .notNull()
+      .references(() => apps.id, { onDelete: 'cascade' }),
+    /** 目录名（如 1.0.0 或兜底 1.0.0-20261222183000-a1b2 / unversioned-...） */
+    releaseId: text('release_id').notNull(),
+    declaredVersion: text('declared_version').notNull().default('0.0.0'),
+    manifestJson: text('manifest_json').notNull(),
+    signatureStatus: text('signature_status'),
+    createdBy: integer('created_by'),
+    isCurrent: integer('is_current', { mode: 'boolean' }).notNull().default(false),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [
+    uniqueIndex('app_releases_app_rel_uq').on(t.appId, t.releaseId),
+    index('app_releases_app_idx').on(t.appId, t.createdAt),
+  ],
+);
+
+// ---------- Agent 一键直推个人访问令牌（user_pats） ----------
+
+/** 个人访问令牌（PAT）：仅存 SHA-256，固定最小作用域 mcp:publish，步升后签发 */
+export const userPats = sqliteTable(
+  'user_pats',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    /** 前缀（如 aap_pat_a1b2）供列表辨识 */
+    tokenPrefix: text('token_prefix').notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    scopes: text('scopes').notNull().default('mcp:publish'),
+    lastUsedAt: integer('last_used_at'),
+    lastIp: text('last_ip'),
+    expiresAt: integer('expires_at').notNull(),
+    revokedAt: integer('revoked_at'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [index('user_pats_user_idx').on(t.userId)],
+);
+

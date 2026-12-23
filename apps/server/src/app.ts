@@ -28,6 +28,7 @@ import { guideRouter } from './routes/guide.js';
 import { portalChromeJs } from './gateway/staticApp.js';
 import { appsRunRouter } from './routes/appsRun.js';
 import { aapRouter } from './routes/aap.js';
+import { mcpRouter } from './routes/mcp.js';
 import { llmGatewayRouter } from './routes/llmGateway.js';
 import { adminLlmRouter } from './routes/adminLlm.js';
 import { adminBillingRouter } from './routes/adminBilling.js';
@@ -57,9 +58,14 @@ export function createApp(cfg: AapConfig = config): Express {
   app.use(sessionMiddleware);
 
   // /api 下的 JSON body 与 CSRF Origin 校验；/app 代理路径不经过这里（W5 起独立挂载）。
-  // 大包体路径（.neon-aap 上传）不在全局解析：由路由内在鉴权之后用 15mb 解析器处理，
+  // 大包体路径（.neon-aap 上传 / MCP 直推）不在全局解析：由路由内在鉴权之后用 15mb 解析器处理，
   // 避免匿名 15MB JSON 解析 DoS 面（渗透测试排除项之一）
-  const LARGE_BODY_PATHS = new Set(['/api/admin/apps/package', '/api/admin/apps/package/preview', '/api/apps/submit']);
+  const LARGE_BODY_PATHS = new Set([
+    '/api/admin/apps/package',
+    '/api/admin/apps/package/preview',
+    '/api/apps/submit',
+    '/api/mcp',
+  ]);
   app.use('/api', (req, res, next) => {
     const p = (req.originalUrl ?? req.url).split('?')[0]!;
     if (LARGE_BODY_PATHS.has(p)) return next();
@@ -124,6 +130,7 @@ export function createApp(cfg: AapConfig = config): Express {
   app.use('/api', adminBillingRouter);
   app.use('/api', appsRunRouter);
   app.use('/api/aap', aapRouter);
+  app.use('/api', mcpRouter);
 
   // 应用网关（B1）：/app/<id>/ 路径反代。必须在 SPA 兜底之前挂载；
   // 不经过 express.json（流式 body 保真），CSRF 不适用（仅 /api 挂载）。

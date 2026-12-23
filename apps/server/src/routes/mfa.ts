@@ -11,7 +11,15 @@ import { sessions, users } from '../db/schema.js';
 import type { SessionUser } from '../types.js';
 import { HttpError, h } from '../lib/httpError.js';
 import { requireAuth, requireStepUp } from '../lib/auth.js';
-import { createSession, markStepUp, stepUpTtlSec, upgradeSessionToFull } from '../lib/session.js';
+import {
+  attachTrustToSession,
+  createSession,
+  markStepUp,
+  revokeAllUserSessionsAndTrust,
+  stepUpTtlSec,
+  upgradeSessionToFull,
+} from '../lib/session.js';
+import { evaluateAndIssueTrust } from '../lib/browserTrust.js';
 import { publicUserOf } from './shared.js';
 import {
   confirmTotp,
@@ -134,6 +142,7 @@ mfaRouter.post(
   h(async (req, res) => {
     const u = req.user!;
     disableTotp(u.id, u.role === 'admin');
+    revokeAllUserSessionsAndTrust(u.id, u.sessionId);
     res.json({ ok: true });
   }),
 );
@@ -175,13 +184,16 @@ mfaRouter.post(
     if (u.authState !== 'password_ok') throw new HttpError(400, 'INVALID_STATE', '当前会话无需 MFA 验证');
     const { token } = (req.body ?? {}) as { token?: string };
     await verifyTotpGuarded(req, u, String(token ?? ''));
-    upgradeSessionToFull(u.sessionId);
-    u.authState = 'full';
     const row = loadUserRow(u.id);
+    const trustId = evaluateAndIssueTrust(req, res, row);
+    const upgraded = upgradeSessionToFull(req, res, u.sessionId, { grantStepUp: true, trustId });
+    u.sessionId = upgraded.newHash;
+    u.authState = 'full';
+    u.stepUpUntil = upgraded.stepUpUntil;
     const info: SessionInfo = {
       user: publicUserOf(row),
       authState: 'full',
-      stepUpUntil: null,
+      stepUpUntil: upgraded.stepUpUntil,
       mustChangePassword: row.mustChangePassword,
       mustEnrollMfa: false,
     };
@@ -208,14 +220,17 @@ mfaRouter.post(
     const result = await passkeyAuthVerify(req, String(requestId ?? ''), response!);
     const u2 = req.user!;
     if (u2.authState === 'password_ok' && u2.id === result.userId) {
-      // 二次因子：升级当前会话
-      upgradeSessionToFull(u2.sessionId);
-      u2.authState = 'full';
+      // 二次因子：升级当前会话（强制轮换 Token + 评估自动信任）
       const row = loadUserRow(u2.id);
+      const trustId = evaluateAndIssueTrust(req, res, row);
+      const upgraded = upgradeSessionToFull(req, res, u2.sessionId, { grantStepUp: true, trustId });
+      u2.sessionId = upgraded.newHash;
+      u2.authState = 'full';
+      u2.stepUpUntil = upgraded.stepUpUntil;
       const info: SessionInfo & { mfaRequired: boolean } = {
         user: publicUserOf(row),
         authState: 'full',
-        stepUpUntil: null,
+        stepUpUntil: upgraded.stepUpUntil,
         mustChangePassword: row.mustChangePassword,
         mustEnrollMfa: false,
         mfaRequired: false,
@@ -265,6 +280,7 @@ mfaRouter.delete(
   h(async (req, res) => {
     const u = req.user!;
     deletePasskey(u.id, String(req.params.id ?? ''), u.role === 'admin', totpConfirmed(u.id));
+    revokeAllUserSessionsAndTrust(u.id, u.sessionId);
     res.json({ ok: true });
   }),
 );
@@ -290,12 +306,20 @@ mfaRouter.post(
     const row = getDb().select().from(users).where(eq(users.id, result.userId)).get();
     if (!row || row.status !== 'active') throw new HttpError(403, 'ACCOUNT_DISABLED', '账号不可用');
     const ip = req.clientIp ?? null;
-    createSession(res, { id: row.id }, { ip, userAgent: req.headers['user-agent'], authState: 'full', grantStepUp: true });
+    const token = createSession(res, { id: row.id }, {
+      ip,
+      userAgent: req.headers['user-agent'],
+      authState: 'full',
+      grantStepUp: true,
+      req,
+    });
+    const trustId = evaluateAndIssueTrust(req, res, row);
+    if (trustId != null) attachTrustToSession(token, trustId);
     audit(`user:${row.id}`, ip, 'login.passkey', { credentialId: result.credentialId });
     const info: SessionInfo & { mfaRequired: boolean } = {
       user: publicUserOf(row),
       authState: 'full',
-      stepUpUntil: null,
+      stepUpUntil: Date.now() + stepUpTtlSec() * 1000,
       mustChangePassword: row.mustChangePassword,
       mustEnrollMfa: false,
       mfaRequired: false,

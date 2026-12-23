@@ -16,7 +16,7 @@ import { seedSettings, setSetting } from '../lib/settings.js';
 import { createApp } from '../app.js';
 import { loadConfig } from '../config/index.js';
 import { handleUpgrade } from '../gateway/wsproxy.js';
-import { appSiteDir } from '../gateway/staticApp.js';
+import { appCurrentCodeDir, appSiteDir } from '../gateway/staticApp.js';
 import { ensurePersistent, persistentPort, stopAllPersistent, stopPersistentFor } from '../lib/sandbox.js';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -559,7 +559,7 @@ describe('M4 安全回归（鉴权与归属校验）', () => {
     expect(((await evil.json()) as { error: { code: string } }).error.code).toBe('APP_EXISTS');
 
     // 归属校验失败 → 不允许触碰正式目录（修复前 rmSync 先行会替换成 EVIL_MARKER）
-    const onDisk = fs.readFileSync(path.join(appSiteDir('victimapp'), 'mod.py'), 'utf8');
+    const onDisk = fs.readFileSync(path.join(appCurrentCodeDir('victimapp'), 'mod.py'), 'utf8');
     expect(onDisk).toContain('VICTIM_ORIGINAL_MARKER');
     expect(onDisk).not.toContain('EVIL_MARKER');
   });

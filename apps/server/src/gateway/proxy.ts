@@ -19,7 +19,8 @@ import { config } from '../config/index.js';
 import { canAccess, findApp, getUrlSecret, isSlug, type UrlSecret } from './registry.js';
 import { signIdentity } from './identity.js';
 import { allowRequest } from './limiter.js';
-import { getSettingInt } from '../lib/settings.js';
+import { sanitizeNextPath } from '@aap/shared';
+import { getSettingBool, getSettingInt } from '../lib/settings.js';
 import { injectChrome, serveHtmlApp, serveSandboxShell, needsIframeSandbox, stripRawPrefix, RAW_SANDBOX_CSP } from './staticApp.js';
 import { ensurePersistent, touchByPort } from '../lib/sandbox.js';
 import { missingRequiredEnv } from '../lib/appEnv.js';
@@ -228,6 +229,23 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
   const user = req.user;
   if (!canAccess(app, user ?? null)) {
     if (!user) {
+      const accept = String(req.headers.accept ?? '');
+      const fetchDest = String(req.headers['sec-fetch-dest'] ?? '');
+      const isHtmlNav =
+        req.method === 'GET' &&
+        accept.includes('text/html') &&
+        req.headers['x-requested-with'] !== 'XMLHttpRequest' &&
+        (!fetchDest || fetchDest === 'document' || fetchDest === 'iframe');
+      if (isHtmlNav) {
+        const base = config.gatewayPrefix ?? '';
+        const nextUrl = sanitizeNextPath(req.originalUrl ?? req.url) ?? `/app/${encodeURIComponent(id)}/`;
+        if (getSettingBool('AUTO_TRUST_ENABLED', false)) {
+          res.redirect(302, `${base}/api/auth/recover?next=${encodeURIComponent(nextUrl)}`);
+          return;
+        }
+        res.redirect(302, `${base}/login?next=${encodeURIComponent(nextUrl)}`);
+        return;
+      }
       return htmlError(res, 403, '需要登录', '应用「%%」需要登录后访问，<a href="/login">去登录</a>', app.name);
     }
     if (user.authState !== 'full') {
@@ -340,17 +358,21 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
       if (dir && !dir.endsWith('/')) dir += '/';
       const baseTag = `<base href="${prefix}/${dir}">`;
       // 猴补丁：a) 剥代理前缀让 history 路由匹配；b) 同源根绝对路径请求
-      // （SPA 的后端 API、Next.js chunk 等）全部改写进代理前缀
+      // （SPA 的后端 API、Next.js chunk 等）全部改写进代理前缀，但豁免门户自身悬浮条与鉴权路径
+      const portalBase = config.gatewayPrefix ?? '';
       const routeFix = `<script>(function(){
   try{
     var PREFIX=${JSON.stringify(prefix)};
+    var BASE=${JSON.stringify(portalBase)};
+    var isPortal=function(u){return u===BASE+"/portal-chrome.js"||u.indexOf(BASE+"/api/portal/chrome-context")===0||u.indexOf(BASE+"/api/auth/")===0;};
     var m=location.pathname.match(/^\\/app\\/[^\\/]+/);
     if(m){var p=location.pathname.slice(m[0].length)||"/";history.replaceState(history.state,"",p+location.search+location.hash);}
-    var isAbs=function(u){return typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(PREFIX)!==0;};
+    var isAbs=function(u){return typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(PREFIX)!==0&&!isPortal(u);};
     var fix=function(u){return isAbs(u)?PREFIX+u:u;};
     var _open=XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open=function(mt,url){if(isAbs(url)){arguments[1]=fix(url);}return _open.apply(this,arguments);};
     var _fetch=window.fetch;
+    window.__aapNativeFetch=_fetch.bind(window);
     window.fetch=function(u,o){return _fetch.call(this,fix(u),o);};
     var _desc=Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,"src");
     if(_desc&&_desc.set){Object.defineProperty(HTMLScriptElement.prototype,"src",{get:_desc.get,set:function(v){return _desc.set.call(this,fix(v));}});}

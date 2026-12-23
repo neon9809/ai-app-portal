@@ -9,15 +9,24 @@
  *  - 找回密码「存在与否」响应一致，防枚举。
  */
 import { Router } from 'express';
-import { and, eq, gt, isNull, lt, ne, sql } from 'drizzle-orm';
-import type { PublicUser, SessionInfo } from '@aap/shared';
+import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm';
+import { sanitizeNextPath, type PublicUser, type SessionInfo } from '@aap/shared';
+import { config } from '../config/index.js';
 import { getDb } from '../db/index.js';
-import { inviteCodes, localCredentials, registrations, sessions, users, userGroupMembers, verificationCodes } from '../db/schema.js';
+import { inviteCodes, localCredentials, registrations, users, userGroupMembers, verificationCodes } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
 import { dummyVerify, hashPassword, randomToken, verifyPassword } from '../lib/passwords.js';
 import { consumePowToken, isBanned, needsPow, recordFailure, recordSuccess } from '../lib/security.js';
 import { issueChallenge, verifyPow } from '../lib/pow.js';
-import { createSession, destroySession, markStepUp, mustEnrollMfaFor } from '../lib/session.js';
+import {
+  attachTrustToSession,
+  createSession,
+  destroySession,
+  markStepUp,
+  mustEnrollMfaFor,
+  revokeAllUserSessionsAndTrust,
+} from '../lib/session.js';
+import { evaluateAndIssueTrust, recoverSessionFromTrust } from '../lib/browserTrust.js';
 import { getSetting, getSettingInt } from '../lib/settings.js';
 import { verifyTurnstile, turnstileEnabled } from '../lib/turnstile.js';
 import { issueCode, maskEmail, verifyCode } from '../lib/verification.js';
@@ -342,11 +351,23 @@ authRouter.post(
       disposeCredentialsFile();
     }
 
-    // MFA 状态机：已启用第二因子 → 半登录态（W4 激活验证端点）；
+    // MFA 状态机：已启用第二因子 → 半登录态（短 TTL 与 cookie maxAge 对齐）；
     // 登录即授予步升窗口（密码为刚验证因子，强制绑 MFA 可立即进行）
     const mfaEnabled = user.mfaEnabled;
     const authState = mfaEnabled ? 'password_ok' : 'full';
-    createSession(res, { id: user.id }, { ip, userAgent: req.headers['user-agent'], authState, grantStepUp: true });
+    const pendingTtl = getSettingInt('SESSION_PENDING_TTL', 300);
+    const token = createSession(res, { id: user.id }, {
+      ip,
+      userAgent: req.headers['user-agent'],
+      authState,
+      ttlSec: mfaEnabled ? pendingTtl : undefined,
+      grantStepUp: true,
+      req,
+    });
+    if (!mfaEnabled) {
+      const trustId = evaluateAndIssueTrust(req, res, user);
+      if (trustId != null) attachTrustToSession(token, trustId);
+    }
     audit(subject, ip, mfaEnabled ? 'login.password_ok' : 'local.login', { userId: user.id });
 
     res.json({
@@ -379,17 +400,6 @@ authRouter.post(
   }),
 );
 
-// GET 登出：统一页面元素（chrome）用；next 仅允许站内 / 与 /app/ 路径
-authRouter.get('/auth/logout', (req, res) => {
-  if (req.user) {
-    audit(`${req.user.kind}:${req.user.id}`, req.clientIp ?? null, 'logout', { via: 'chrome' });
-  }
-  destroySession(req, res);
-  const next = String((req.query.next as string | undefined) ?? '/');
-  const safe = next.startsWith('/app/') || next === '/' || next.startsWith('/?');
-  res.redirect(302, safe ? next : '/');
-});
-
 authRouter.post(
   '/auth/logout',
   h(async (req, res) => {
@@ -398,6 +408,51 @@ authRouter.post(
     }
     destroySession(req, res);
     res.json({ ok: true });
+  }),
+);
+
+/** 无感渐进式自动信任静默恢复（前端 401 时调用；恢复会话 stepUpUntil 恒为 null） */
+authRouter.post(
+  '/auth/recover',
+  h(async (req, res) => {
+    const r = recoverSessionFromTrust(req, res);
+    if (!r.ok) {
+      res.status(401).json({ error: { code: 'TRUST_INVALID', message: '自动信任未生效，请登录' } });
+      return;
+    }
+    const row = loadUserById(r.user.id);
+    const info: SessionInfo = {
+      user: publicUserOf(row),
+      authState: 'full',
+      stepUpUntil: null,
+      mustChangePassword: row.mustChangePassword,
+      mustEnrollMfa: mustEnrollMfaFor(row),
+    };
+    res.json(info);
+  }),
+);
+
+/** 网关直达链接（/app/<id>/）的静默恢复跳板：恢复成功直达 next，否则跳 /login?next= */
+authRouter.get(
+  '/auth/recover',
+  h(async (req, res) => {
+    const base = config.gatewayPrefix ?? '';
+    const safeNext = sanitizeNextPath(typeof req.query.next === 'string' ? req.query.next : null) ?? '/';
+    const r = recoverSessionFromTrust(req, res);
+    if (r.ok) {
+      const row = loadUserById(r.user.id);
+      if (row.mustChangePassword) {
+        res.redirect(302, `${base}/initialize?next=${encodeURIComponent(safeNext)}`);
+        return;
+      }
+      if (mustEnrollMfaFor(row)) {
+        res.redirect(302, `${base}/mfa-setup?next=${encodeURIComponent(safeNext)}`);
+        return;
+      }
+      res.redirect(302, `${base}${safeNext}`);
+      return;
+    }
+    res.redirect(302, `${base}/login?next=${encodeURIComponent(safeNext)}`);
   }),
 );
 
@@ -508,16 +563,18 @@ authRouter.get('/auth/oidc/callback', h(async (req, res) => {
       return;
     }
     recordSuccess(ip, `oidc:${profile.subject}`);
-    createSession(res, { id: row!.id }, { ip, userAgent: req.headers['user-agent'], authState: 'full', grantStepUp: true });
+    createSession(res, { id: row!.id }, { ip, userAgent: req.headers['user-agent'], authState: 'full', grantStepUp: true, req });
     audit(`oidc:${profile.subject}`, ip, 'oidc.login', { userId: row!.id });
-    res.redirect(302, '/');
+    const base = config.gatewayPrefix ?? '';
+    res.redirect(302, `${base}${profile.nextPath ?? '/'}`);
   } catch (err) {
+    const base = config.gatewayPrefix ?? '';
     if (err instanceof HttpError) {
-      res.redirect(302, `/login?error=${encodeURIComponent(err.code)}`);
+      res.redirect(302, `${base}/login?error=${encodeURIComponent(err.code)}`);
       return;
     }
     console.error('[oidc] callback failed:', err);
-    res.redirect(302, '/login?error=oidc_failed');
+    res.redirect(302, `${base}/login?error=oidc_failed`);
   }
 }));
 
@@ -625,8 +682,8 @@ authRouter.post(
 
     await writeLocalCredentials(user.id, newPassword);
     getDb().update(users).set({ mustChangePassword: false }).where(eq(users.id, user.id)).run();
-    // 全端踢下线
-    getDb().delete(sessions).where(eq(sessions.userId, user.id)).run();
+    // 全端踢下线 + 清自动信任 + 断 WS + 吊销 PAT
+    revokeAllUserSessionsAndTrust(user.id, undefined, { revokePats: true });
     audit(`local:${user.username}`, ip, 'local.password.reset', { userId: user.id });
     res.json({ ok: true });
   }),
@@ -654,11 +711,8 @@ authRouter.post(
     }
     await writeLocalCredentials(u.id, newPassword);
     getDb().update(users).set({ mustChangePassword: false }).where(eq(users.id, u.id)).run();
-    // 其他会话全部踢下线，保留当前会话
-    getDb()
-      .delete(sessions)
-      .where(and(eq(sessions.userId, u.id), ne(sessions.tokenHash, u.sessionId)))
-      .run();
+    // 其他会话全部踢下线 + 全量清自动信任 + 断 WS + 吊销 PAT，保留当前会话
+    revokeAllUserSessionsAndTrust(u.id, u.sessionId, { revokePats: true });
     audit(`${u.kind}:${u.id}`, req.clientIp ?? null, 'local.password.change', {});
     res.json({ ok: true });
   }),

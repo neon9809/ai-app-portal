@@ -67,7 +67,7 @@ build_one() {
   mv "$stage/app/ai-app-portal-native_${VERSION}_linux_${arch}" "$stage/app/server"
   # 开发指南/平台文档随包（guideRouter 定位 <载荷根>/assets/；旧 native 包亦补齐）
   mkdir -p "$stage/app/server/assets"
-  cp "$REPO/ai-app-portal-docs/app-develop.skill-v0.2.md" \
+  cp "$REPO/ai-app-portal-docs/app-develop.skill-v0.3.md" \
      "$REPO/README.md" \
      "$REPO/ai-app-portal-docs/app-develop-internal.skill.md" \
      "$stage/app/server/assets/"

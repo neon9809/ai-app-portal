@@ -17,12 +17,14 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
 import { useEffect, useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { parseUserAgent } from '@aap/shared';
 import { api, ApiError } from '../api/client';
 import { obtainPowToken } from '../lib/pow';
 import { useSession } from '../state/session';
@@ -30,6 +32,7 @@ import { useStepUp, withStepUp } from '../components/StepUpModal';
 import { registerNewPasskey } from '../lib/mfaClient';
 import { BUILTIN_THEMES, useTheme } from '../theme/themes';
 import { AppEnvModal } from '../components/AppEnvModal';
+import { AppReleasesDrawer } from '../components/AppReleasesDrawer';
 
 // ---------- 主页面 ----------
 
@@ -38,12 +41,16 @@ interface SessionRow {
   current: boolean;
   ip: string | null;
   userAgent: string | null;
+  deviceName?: string;
+  trusted?: boolean;
   createdAt: number;
   lastSeenAt: number;
+  expiresAt?: number;
 }
 
 export function AccountPage() {
   const { me, refetch } = useSession();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const [stepUpModal, ensureStepUp] = useStepUp();
   const [profileForm] = Form.useForm();
@@ -188,6 +195,8 @@ export function AccountPage() {
       <Typography.Title level={4}>个人中心</Typography.Title>
 
       <Tabs
+        activeKey={searchParams.get('tab') || 'appearance'}
+        onChange={(k) => setSearchParams({ tab: k }, { replace: true })}
         items={[
           {
             key: 'appearance',
@@ -257,7 +266,30 @@ export function AccountPage() {
                 <Card title="多因子认证（MFA）" extra={user.mfaEnabled ? <Tag color="green">已启用</Tag> : <Tag color="orange">未启用</Tag>}>
                   <MfaManageBody ensureStepUp={ensureStepUp} />
                 </Card>
-                <Card title="登录会话">
+                <Card
+                  title="登录会话"
+                  extra={
+                    sessions.some((s) => !s.current) ? (
+                      <Popconfirm
+                        title="退出其他全部设备？"
+                        description="其他设备的登录会话与浏览器自动信任将被一并清除。"
+                        onConfirm={async () => {
+                          try {
+                            await api('/api/user/sessions/revoke-others', { method: 'POST' });
+                            message.success('已退出其他全部设备');
+                            void loadSessions();
+                          } catch (err) {
+                            message.error(err instanceof Error ? err.message : '操作失败');
+                          }
+                        }}
+                      >
+                        <Button size="small" danger>
+                          退出其他全部设备
+                        </Button>
+                      </Popconfirm>
+                    ) : null
+                  }
+                >
                   <Table<SessionRow>
                     size="small"
                     rowKey="id"
@@ -268,24 +300,33 @@ export function AccountPage() {
                         title: '设备 / IP',
                         render: (_, r) => (
                           <div>
-                            <div style={{ fontSize: 12 }}>{(r.userAgent ?? '未知设备').slice(0, 60)}</div>
+                            <Tooltip title={r.userAgent || '无 User-Agent 记录'}>
+                              <span style={{ fontSize: 13, fontWeight: 500 }}>
+                                {r.deviceName || parseUserAgent(r.userAgent)}
+                              </span>
+                            </Tooltip>
                             <div style={{ color: 'var(--aap-text-secondary)', fontSize: 12 }}>{r.ip ?? '—'}</div>
                           </div>
                         ),
                       },
                       {
                         title: '最近活跃',
-                        width: 150,
+                        width: 155,
                         render: (_, r) => new Date(r.lastSeenAt).toLocaleString(),
                       },
                       {
+                        title: '会话到期',
+                        width: 155,
+                        render: (_, r) => (r.expiresAt ? new Date(r.expiresAt).toLocaleString() : '—'),
+                      },
+                      {
                         title: '',
-                        width: 110,
+                        width: 100,
                         render: (_, r) =>
                           r.current ? (
-                            <Tag>当前会话</Tag>
+                            <Tag color="blue">当前设备</Tag>
                           ) : (
-                            <Popconfirm title="下线该会话？" onConfirm={() => void kickSession(r)}>
+                            <Popconfirm title="下线该设备并吊销其自动信任？" onConfirm={() => void kickSession(r)}>
                               <Button size="small" danger>
                                 踢下线
                               </Button>
@@ -735,9 +776,12 @@ function MembershipTopupTab(): ReactNode {
   const data = useQuery({ queryKey: ['membership'], queryFn: () => api<MembershipData>('/api/user/membership') });
   const billing = useQuery({
     queryKey: ['billing'],
-    queryFn: () => api<{ showTopupPanel: boolean }>('/api/user/billing'),
+    queryFn: () =>
+      api<{ showTopupPanel: boolean; topupQuote?: { tokensPerFen: number; minFen: number } }>('/api/user/billing'),
   });
   const showTopup = billing.data?.showTopupPanel !== false;
+  const tokensPerFen = billing.data?.topupQuote?.tokensPerFen ?? 1000;
+  const minFen = billing.data?.topupQuote?.minFen ?? 100;
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
   const [redeemCode, setRedeemCode] = useState('');
@@ -756,18 +800,40 @@ function MembershipTopupTab(): ReactNode {
     }
   }
 
-  async function topup(fen: number): Promise<void> {
+  async function topup(fen: number, overrideRate?: number): Promise<void> {
+    const rate = overrideRate ?? tokensPerFen;
     setBusy(true);
     try {
-      const r = await api<TopupResult>('/api/user/topup', { method: 'POST', json: { priceFen: fen } });
+      const r = await api<TopupResult>('/api/user/topup', {
+        method: 'POST',
+        json: { priceFen: fen, expectedTokensPerFen: rate },
+      });
       message.info(`充值订单已创建（${yuan(fen)} → ${r.tokens?.toLocaleString()} 额度），等待确认到账`);
       void qc.invalidateQueries({ queryKey: ['membership'] });
     } catch (err) {
+      const apiErr = err as ApiError | undefined;
+      if (apiErr?.code === 'QUOTE_CHANGED') {
+        const latestRate = Number((apiErr.details as { tokensPerFen?: number } | undefined)?.tokensPerFen ?? 0);
+        void qc.invalidateQueries({ queryKey: ['billing'] });
+        if (latestRate > 0) {
+          Modal.confirm({
+            title: '充值单价已更新',
+            content: `当前最新单价为 1 元 = ${(latestRate * 100).toLocaleString()} 额度，${yuan(fen)} 将到账 ${(fen * latestRate).toLocaleString()} 额度。是否按最新报价下单？`,
+            okText: '按新报价下单',
+            cancelText: '取消',
+            onOk: () => topup(fen, latestRate),
+          });
+          return;
+        }
+      }
       message.error(err instanceof Error ? err.message : '下单失败');
     } finally {
       setBusy(false);
     }
   }
+
+  const customYuan = Number(amount);
+  const customFen = Number.isFinite(customYuan) && customYuan > 0 ? Math.round(customYuan * 100) : 0;
 
   const d = data.data;
   return (
@@ -844,7 +910,7 @@ function MembershipTopupTab(): ReactNode {
         <Space wrap>
           {[1000, 5000, 10000].map((fen) => (
             <Button key={fen} onClick={() => void topup(fen)} loading={busy}>
-              {yuan(fen)} → {(fen * 10).toLocaleString()} 额度
+              {yuan(fen)} → {(fen * tokensPerFen).toLocaleString()} 额度
             </Button>
           ))}
           <Input
@@ -854,17 +920,22 @@ function MembershipTopupTab(): ReactNode {
             onChange={(e) => setAmount(e.target.value)}
           />
           <Button
+            loading={busy}
             onClick={() => {
-              const yuan_ = Number(amount);
-              if (Number.isFinite(yuan_) && yuan_ >= 1) void topup(Math.round(yuan_ * 100));
-              else message.warning('最低 1 元');
+              if (customFen >= minFen) void topup(customFen);
+              else message.warning(`最低 ${(minFen / 100).toFixed(2)} 元`);
             }}
           >
             充值
           </Button>
         </Space>
+        {customFen >= minFen ? (
+          <Typography.Paragraph style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>
+            预计到账：<strong>{(customFen * tokensPerFen).toLocaleString()}</strong> 额度
+          </Typography.Paragraph>
+        ) : null}
         <Typography.Paragraph type="secondary" style={{ marginTop: 8, fontSize: 12 }}>
-          计费单价：1 元 = 1000 额度（管理员可调）。订单创建后等待确认到账，到账即入账。
+          计费单价：1 元 = {(tokensPerFen * 100).toLocaleString()} 额度（管理员可调）。订单创建后等待确认到账，到账即入账。
         </Typography.Paragraph>
       </Card>
       ) : null}
@@ -928,6 +999,7 @@ function MyAppsTab(): ReactNode {
   const [uploading, setUploading] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [envApp, setEnvApp] = useState<MyAppRow | null>(null);
+  const [relApp, setRelApp] = useState<MyAppRow | null>(null);
 
   async function onFile(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
     const f = e.target.files?.[0];
@@ -936,8 +1008,8 @@ function MyAppsTab(): ReactNode {
     setLastError(null);
     try {
       const dataBase64 = String(await f.arrayBuffer().then((b) => btoa(String.fromCharCode(...new Uint8Array(b)))));
-      const r = await api<{ id: string; review: string }>('/api/apps/submit', { method: 'POST', json: { filename: f.name, dataBase64 } });
-      message.success(`包「${r.id}」上传成功，仅自己可见${r.review === 'pending' ? '（重新进入审核）' : ''}`);
+      const r = await api<{ id: string; review: string; releaseId?: string }>('/api/apps/submit', { method: 'POST', json: { filename: f.name, dataBase64 } });
+      message.success(`包「${r.id}」${r.releaseId ? `（${r.releaseId}）` : ''}上传成功${r.review === 'pending' ? '（进入审核，线上旧版不受影响）' : ''}`);
       void qc.invalidateQueries({ queryKey: ['my-apps'] });
     } catch (err) {
       setLastError(err instanceof Error ? err.message : '上传失败');
@@ -954,11 +1026,26 @@ function MyAppsTab(): ReactNode {
     rejected: <Tag color="red">已驳回</Tag>,
   };
 
+  const navigate = useNavigate();
+
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-      <Card size="small" title="上传 .neon-aap 包" extra={<Tag bordered={false} color="blue" style={{ fontSize: 11 }}>python 沙箱运行时已上线</Tag>}>
+      <Card
+        size="small"
+        title="上传 .neon-aap 包"
+        extra={
+          <Space size="small">
+            <Button size="small" type="link" onClick={() => navigate('/agent-publish')}>
+              Agent 一键直推（MCP） →
+            </Button>
+            <Tag bordered={false} color="blue" style={{ fontSize: 11 }}>
+              python 沙箱运行时已上线
+            </Tag>
+          </Space>
+        }
+      >
         <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-          上传后默认仅自己可见可用；要公开给所有用户，请提交审核（管理员将查看代码与能力声明）。
+          上传后默认仅自己可见可用；同名更新自动留痕并保留持久化数据；要开放给同事使用请提交审核。
         </Typography.Paragraph>
         <input type="file" accept=".zip,.neon-aap" onChange={(e) => void onFile(e)} disabled={uploading} />
         {uploading ? <Typography.Text type="secondary">上传校验中…</Typography.Text> : null}
@@ -973,8 +1060,8 @@ function MyAppsTab(): ReactNode {
           dataSource={mine.data?.apps ?? []}
           columns={[
             { title: '应用', dataIndex: 'id', width: 160 },
-            { title: '运行', width: 110, render: (_, r) => (r.runtimeMode === 'invoked' ? '按调用' : r.runtimeMode === 'persistent' ? '持久服务' : '—') },
-            { title: '审核', width: 120, render: (_, r) => REVIEW_TAG[r.reviewStatus] ?? <Tag>{r.reviewStatus}</Tag> },
+            { title: '运行', width: 100, render: (_, r) => (r.runtimeMode === 'invoked' ? '按调用' : r.runtimeMode === 'persistent' ? '持久服务' : '—') },
+            { title: '审核', width: 110, render: (_, r) => REVIEW_TAG[r.reviewStatus] ?? <Tag>{r.reviewStatus}</Tag> },
             {
               title: '驳回理由',
               ellipsis: true,
@@ -982,9 +1069,12 @@ function MyAppsTab(): ReactNode {
             },
             {
               title: '操作',
-              width: 200,
+              width: 260,
               render: (_, r) => (
                 <Space size="small" wrap>
+                  <Button size="small" onClick={() => setRelApp(r)}>
+                    版本/回滚
+                  </Button>
                   <Button size="small" onClick={() => setEnvApp(r)}>
                     环境变量
                   </Button>
@@ -1013,6 +1103,13 @@ function MyAppsTab(): ReactNode {
       </Card>
 
       <AppEnvModal appId={envApp?.id ?? ''} appName={envApp?.id ?? ''} open={envApp != null} onClose={() => setEnvApp(null)} />
+      <AppReleasesDrawer
+        appId={relApp?.id ?? ''}
+        appName={relApp?.name ?? relApp?.id ?? ''}
+        open={relApp != null}
+        onClose={() => setRelApp(null)}
+        onRolledBack={() => void qc.invalidateQueries({ queryKey: ['my-apps'] })}
+      />
     </Space>
   );
 }

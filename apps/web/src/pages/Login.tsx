@@ -1,25 +1,25 @@
 /**
- * 登录页（A2/A3）：密码登录 → PoW 条件网关 → MFA 挑战（TOTP/恢复码/Passkey）
- * → 强制流程跳转（改密 / 绑 MFA）。
+ * 登录页（A2/A3/Batch 2）：密码登录 → PoW 条件网关 → MFA 挑战（刷新不丢状态）
+ * → 可选 Passkey 首屏一键登录（仅后台开启 + 安全上下文 + 浏览器支持时显示）
+ * → OIDC 单点登录（透传 ?next=）→ 强制流程跳转（改密 / 绑 MFA / 安全回跳）。
  */
 import { Alert, Button, Card, Form, Input, Tabs, Typography, message } from 'antd';
 import { KeyOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
-import { useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { withBase } from '../lib/base';
 import { useQuery } from '@tanstack/react-query';
-import type { PortalBootstrap } from '@aap/shared';
+import { sanitizeNextPath, type PortalBootstrap, type SessionInfo } from '@aap/shared';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { api, ApiError } from '../api/client';
-import { obtainPowToken, solvePow, type PowChallenge } from '../lib/pow';
-import { usePostAuthRedirect } from '../state/session';
-import type { SessionInfo } from '@aap/shared';
+import { solvePow, type PowChallenge } from '../lib/pow';
+import { usePostAuthRedirect, useSession } from '../state/session';
 
 type LoginResult = SessionInfo & { mfaRequired: boolean };
 
 export function LoginPage() {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const safeNext = sanitizeNextPath(searchParams.get('next'));
   // OIDC 回跳错误提示（auth.ts callback redirect 到 /login?error=<code>）
   const oidcError = searchParams.get('error');
   const oidcErrorMessages: Record<string, string> = {
@@ -32,15 +32,30 @@ export function LoginPage() {
     queryKey: ['bootstrap'],
     queryFn: () => api<PortalBootstrap>('/api/portal/bootstrap'),
   });
+  const { status } = useSession();
   const redirect = usePostAuthRedirect();
   const [loading, setLoading] = useState(false);
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaLoading, setMfaLoading] = useState(false);
+  const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [powHint, setPowHint] = useState<string | null>(null);
+
+  // MFA 验证途中刷新页面：服务端仍为 password_ok（403 MFA_REQUIRED）→ 自动停留在 MFA 验证步
+  useEffect(() => {
+    if (status === 'mfa_pending') {
+      setMfaRequired(true);
+    }
+  }, [status]);
+
+  const showPasswordlessPasskey =
+    boot?.auth?.passkeyLoginEnabled === true &&
+    typeof window !== 'undefined' &&
+    window.isSecureContext &&
+    Boolean(window.PublicKeyCredential);
 
   async function proceed(r: { mustChangePassword?: boolean; mustEnrollMfa?: boolean }): Promise<void> {
     message.success('登录成功');
-    redirect(r);
+    redirect(r, safeNext);
   }
 
   async function onFinish(values: { username: string; password: string }): Promise<void> {
@@ -106,7 +121,7 @@ export function LoginPage() {
     }
   }
 
-  async function onPasskeyLogin(): Promise<void> {
+  async function onMfaPasskey(): Promise<void> {
     setMfaLoading(true);
     try {
       const { requestId, options } = await api<{ requestId: string; options: unknown }>(
@@ -125,6 +140,30 @@ export function LoginPage() {
       setMfaLoading(false);
     }
   }
+
+  async function onPasswordlessPasskey(): Promise<void> {
+    setPasskeyLoading(true);
+    try {
+      const { requestId, options } = await api<{ requestId: string; options: unknown }>(
+        '/api/auth/login/passkey/options',
+        { method: 'POST' },
+      );
+      const response = await startAuthentication({ optionsJSON: options as never });
+      const r = await api<SessionInfo>('/api/auth/login/passkey/verify', {
+        method: 'POST',
+        json: { requestId, response },
+      });
+      await proceed(r);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : 'Passkey 登录失败');
+    } finally {
+      setPasskeyLoading(false);
+    }
+  }
+
+  const oidcHref = withBase(
+    safeNext ? `/api/auth/oidc/start?next=${encodeURIComponent(safeNext)}` : '/api/auth/oidc/start',
+  );
 
   return (
     <Card style={{ maxWidth: 420, margin: '48px auto' }}>
@@ -172,14 +211,14 @@ export function LoginPage() {
                   </span>
                 ),
                 children: (
-                  <Button onClick={onPasskeyLogin} loading={mfaLoading} block>
+                  <Button onClick={onMfaPasskey} loading={mfaLoading} block>
                     使用 Passkey 验证
                   </Button>
                 ),
               },
             ]}
           />
-          <Button type="link" onClick={() => navigate('/login')} style={{ paddingLeft: 0 }}>
+          <Button type="link" onClick={() => setMfaRequired(false)} style={{ paddingLeft: 0 }}>
             返回重新登录
           </Button>
         </>
@@ -196,6 +235,17 @@ export function LoginPage() {
               登录
             </Button>
           </Form>
+          {showPasswordlessPasskey ? (
+            <Button
+              block
+              icon={<KeyOutlined />}
+              loading={passkeyLoading}
+              onClick={() => void onPasswordlessPasskey()}
+              style={{ marginTop: 10 }}
+            >
+              使用 Passkey 一键登录
+            </Button>
+          ) : null}
           {powHint ? (
             <Alert type="warning" showIcon message={powHint} style={{ marginTop: 12 }} />
           ) : null}
@@ -206,7 +256,7 @@ export function LoginPage() {
                 <span style={{ color: 'var(--aap-text-secondary)', fontSize: 12 }}>或</span>
                 <div style={{ flex: 1, height: 1, background: 'var(--aap-border)' }} />
               </div>
-              <Button block href={withBase('/api/auth/oidc/start')}>
+              <Button block href={oidcHref}>
                 使用 OIDC 单点登录
               </Button>
             </>

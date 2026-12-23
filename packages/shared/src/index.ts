@@ -83,6 +83,10 @@ export interface PortalBootstrap {
   needsInit: boolean;
   /** OIDC 单点登录是否已配置启用 */
   oidc: { enabled: boolean };
+  /** 登录页可选能力开关 */
+  auth?: {
+    passkeyLoginEnabled: boolean;
+  };
 }
 
 // ---------- 应用（B4 / 门户卡片墙） ----------
@@ -105,7 +109,7 @@ export interface AppCard {
   /** 应用形态（python 包的执行入口区分） */
   kind?: 'upstream' | 'html' | 'package';
   runtimeMode?: 'invoked' | 'persistent' | null;
-};
+}
 
 // ---------- 常量 ----------
 
@@ -120,6 +124,8 @@ export const IDENTITY_TTL_MS = 10 * 60 * 1000;
 
 /** 会话 cookie 名 */
 export const SESSION_COOKIE = 'aap_sid';
+/** 无感渐进式自动信任 cookie 名 */
+export const TRUST_COOKIE = 'aap_trust';
 
 export const APP_PATH_PREFIX = '/app';
 
@@ -133,3 +139,105 @@ export const BUILTIN_THEME_IDS = [
   'graphite',
 ] as const;
 export type BuiltinThemeId = (typeof BUILTIN_THEME_IDS)[number];
+
+// ---------- 共享纯函数：站内安全回跳校验 & 轻量 UA 设备解析 ----------
+
+const NEXT_ALLOWED_PREFIXES = ['/app', '/run', '/open', '/guide', '/account', '/agent-publish'];
+const NEXT_DENIED_PREFIXES = ['/login', '/register', '/forgot', '/initialize', '/mfa-setup'];
+
+/**
+ * 校验登录前目标路径（?next=）是否为安全的站内相对路径（防开放重定向）。
+ * 仅允许单 `/` 开头且命中门户白名单路径（/、/app/...、/run/...、/open/...、/guide、/account、/agent-publish）。
+ */
+export function sanitizeNextPath(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || s.length > 2048) return null;
+  // 拒绝控制字符与反斜杠（防 CRLF / /\evil.com 浏览器归一化绕过）
+  if (/[\x00-\x1f\x7f\\]/.test(s)) return null;
+  if (!s.startsWith('/') || s.startsWith('//')) return null;
+
+  // 拆出 pathname（在首个 ? 或 # 之前）
+  const qIdx = s.indexOf('?');
+  const hIdx = s.indexOf('#');
+  const cut =
+    qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : qIdx >= 0 ? qIdx : hIdx >= 0 ? hIdx : s.length;
+  const pathname = s.slice(0, cut);
+  const rest = s.slice(cut);
+
+  // 路径段拒绝 . / .. 与编码后的反斜杠或协议样式，防归一化逃逸白名单
+  if (!pathname.startsWith('/') || pathname.startsWith('//')) return null;
+  const segs = pathname.split('/');
+  for (const seg of segs) {
+    if (seg === '.' || seg === '..') return null;
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\') || /[\x00-\x1f\x7f]/.test(dec)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  // 拒绝认证流程自身页面，避免循环重定向
+  if (NEXT_DENIED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
+    return null;
+  }
+  const allowed =
+    pathname === '/' ||
+    NEXT_ALLOWED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  if (!allowed) return null;
+
+  return `${pathname}${rest}`;
+}
+
+/** 轻量零依赖 User-Agent 解析器：转为「浏览器 · 系统」可读设备名 */
+export function parseUserAgent(ua: string | null | undefined): string {
+  const s = (ua ?? '').trim();
+  if (!s) return '未知设备';
+
+  let browser = '';
+  let m: RegExpMatchArray | null = null;
+  if ((m = /Edg(?:A|iOS)?\/(\d+)/.exec(s))) {
+    browser = `Edge ${m[1]}`;
+  } else if ((m = /OPR\/(\d+)/.exec(s))) {
+    browser = `Opera ${m[1]}`;
+  } else if ((m = /MicroMessenger\/(\d+(?:\.\d+)?)/.exec(s))) {
+    browser = `微信 ${m[1]}`;
+  } else if ((m = /DingTalk\/(\d+(?:\.\d+)?)/.exec(s))) {
+    browser = `钉钉 ${m[1]}`;
+  } else if ((m = /Firefox\/(\d+)/.exec(s)) || (m = /FxiOS\/(\d+)/.exec(s))) {
+    browser = `Firefox ${m[1]}`;
+  } else if ((m = /(?:Chrome|CriOS)\/(\d+)/.exec(s))) {
+    browser = `Chrome ${m[1]}`;
+  } else if (/Safari\//.test(s) && (m = /Version\/(\d+)/.exec(s))) {
+    browser = `Safari ${m[1]}`;
+  } else if (/Safari\//.test(s)) {
+    browser = 'Safari';
+  } else if ((m = /^(curl|python-requests|httpx|node|undici)\/?([\d.]*)/i.exec(s))) {
+    browser = m[2] ? `${m[1]} ${m[2]}` : m[1]!;
+  } else {
+    browser = '浏览器';
+  }
+
+  let os = '';
+  if (/iPhone/.test(s)) {
+    os = 'iPhone';
+  } else if (/iPad/.test(s)) {
+    os = 'iPad';
+  } else if (/Android/i.test(s)) {
+    os = 'Android';
+  } else if (/Macintosh|Mac OS X/i.test(s)) {
+    os = 'macOS';
+  } else if (/Windows NT/i.test(s)) {
+    os = 'Windows';
+  } else if (/CrOS/.test(s)) {
+    os = 'ChromeOS';
+  } else if (/Linux/i.test(s)) {
+    os = 'Linux';
+  }
+
+  return os ? `${browser} · ${os}` : browser;
+}
+

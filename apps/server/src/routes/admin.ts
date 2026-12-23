@@ -2,14 +2,16 @@
  * 管理后台 API（E1）：用户管理、运行时安全策略（settings）、审计查询、
  * 首配向导总览（E2-②）、邀请码签发。
  */
+import fs from 'node:fs';
 import { Router } from 'express';
 import { and, eq, gt, isNull, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
-import { AAP_VERSION } from '@aap/shared';
+import { AAP_VERSION, parseUserAgent } from '@aap/shared';
 import { getDb, getSqlite } from '../db/index.js';
-import { apps, inviteCodes, sessions, trustedSigningKeys, users } from '../db/schema.js';
+import { apps, browserTrusts, inviteCodes, sessions, trustedSigningKeys, users } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
 import { requireAdmin } from '../lib/auth.js';
+import { revokeAllUserSessionsAndTrust } from '../lib/session.js';
 import { publicUserOf } from './shared.js';
 import { getEmailChannel, outboundMailConfigured } from '../lib/verification.js';
 import { generatePassword } from '../lib/passwords.js';
@@ -19,6 +21,7 @@ import { audit } from '../lib/audit.js';
 import { stopAllPersistent } from '../lib/sandbox.js';
 import { createGroup, deleteGroup, groupMemberIds, listGroups, setGroupMembers, updateGroup } from '../lib/groups.js';
 import { status as tlsStatus } from '../gateway/tls.js';
+import { createHotBackup, deleteBackup, listBackups, resolveBackupPath } from '../lib/backup.js';
 
 export const adminRouter = Router();
 
@@ -83,7 +86,10 @@ adminRouter.put(
         if (admins <= 1) throw new HttpError(409, 'LAST_ADMIN', '至少保留一名管理员');
       }
       getDb().update(users).set({ role }).where(eq(users.id, uid)).run();
-      // 角色每请求随会话装载读取，变更即时生效，无需踢会话
+      if (role !== target.role) {
+        // 角色提权/降权一律全端清会话 + 自动信任 + WS，按新角色策略重新评估
+        revokeAllUserSessionsAndTrust(uid);
+      }
       audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.user.role', { uid, role });
     }
 
@@ -98,7 +104,7 @@ adminRouter.put(
       if (uid === req.user!.id) throw new HttpError(400, 'CANNOT_DISABLE_SELF', '不能禁用自己的账号');
       getDb().update(users).set({ status: body.status }).where(eq(users.id, uid)).run();
       if (body.status === 'disabled') {
-        getDb().delete(sessions).where(eq(sessions.userId, uid)).run(); // 禁用即踢下线
+        revokeAllUserSessionsAndTrust(uid, undefined, { revokePats: true }); // 禁用即踢全端会话、自动信任、WS 与 PAT
       }
       audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.user.status', { uid, status: body.status });
     }
@@ -118,9 +124,56 @@ adminRouter.post(
     // upsert：OIDC 用户没有本地凭据行，直接 UPDATE 会静默无效（下发的密码登录不上）
     await writeLocalCredentials(uid, password);
     getDb().update(users).set({ mustChangePassword: true }).where(eq(users.id, uid)).run();
-    getDb().delete(sessions).where(eq(sessions.userId, uid)).run(); // 重置即全端踢下线
+    revokeAllUserSessionsAndTrust(uid, undefined, { revokePats: true }); // 重置即全端踢下线 + 清信任 + 断 WS + 吊销 PAT
     audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.user.password_reset', { uid });
     res.json({ ok: true, password });
+  }),
+);
+
+adminRouter.get(
+  '/admin/users/:id/sessions',
+  h(async (req, res) => {
+    const uid = Number(req.params.id);
+    const target = getDb().select({ id: users.id }).from(users).where(eq(users.id, uid)).get();
+    if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+    const now = Date.now();
+    const rows = getDb()
+      .select()
+      .from(sessions)
+      .where(and(eq(sessions.userId, uid), gt(sessions.expiresAt, now)))
+      .orderBy(sql`last_seen_at DESC`)
+      .all();
+    const trusts = getDb()
+      .select()
+      .from(browserTrusts)
+      .where(and(eq(browserTrusts.userId, uid), gt(browserTrusts.maxExpiresAt, now), gt(browserTrusts.idleExpiresAt, now)))
+      .all();
+    res.json({
+      sessions: rows.map((s) => ({
+        id: s.tokenHash.slice(0, 12),
+        ip: s.ip,
+        userAgent: s.userAgent,
+        deviceName: parseUserAgent(s.userAgent),
+        authState: s.authState,
+        trusted: s.trustId != null,
+        createdAt: s.createdAt,
+        lastSeenAt: s.lastSeenAt,
+        expiresAt: s.expiresAt,
+      })),
+      trustCount: trusts.length,
+    });
+  }),
+);
+
+adminRouter.delete(
+  '/admin/users/:id/sessions',
+  h(async (req, res) => {
+    const uid = Number(req.params.id);
+    const target = getDb().select({ id: users.id }).from(users).where(eq(users.id, uid)).get();
+    if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+    revokeAllUserSessionsAndTrust(uid);
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.user.sessions_revoked', { uid });
+    res.json({ ok: true });
   }),
 );
 
@@ -131,6 +184,7 @@ adminRouter.delete(
     if (uid === req.user!.id) throw new HttpError(400, 'CANNOT_DELETE_SELF', '不能删除自己的账号');
     const target = getDb().select().from(users).where(eq(users.id, uid)).get();
     if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+    revokeAllUserSessionsAndTrust(uid, undefined, { revokePats: true });
     getDb().delete(users).where(eq(users.id, uid)).run();
     audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.user.deleted', { uid });
     res.json({ ok: true });
@@ -394,5 +448,49 @@ adminRouter.get(
       },
       liveSessions,
     });
+  }),
+);
+
+// ---------- SQLite 在线一致性热备（Batch 3，#25） ----------
+
+adminRouter.get(
+  '/admin/backups',
+  h(async (_req, res) => {
+    res.json({ backups: listBackups() });
+  }),
+);
+
+adminRouter.post(
+  '/admin/backups',
+  h(async (req, res) => {
+    const body = (req.body ?? {}) as { includeMasterKey?: boolean };
+    const result = createHotBackup({ includeMasterKey: body.includeMasterKey === true });
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.backup.created', {
+      filename: result.filename,
+      sizeBytes: result.sizeBytes,
+      includeMasterKey: result.includeMasterKey,
+      appsCount: result.appsBackedUp.length,
+    });
+    res.json({ ok: true, backup: result });
+  }),
+);
+
+adminRouter.get(
+  '/admin/backups/:filename',
+  h(async (req, res) => {
+    const filename = String(req.params.filename ?? '');
+    const abs = resolveBackupPath(filename);
+    if (!fs.existsSync(abs)) throw new HttpError(404, 'BACKUP_NOT_FOUND', '备份文件不存在');
+    res.download(abs, filename);
+  }),
+);
+
+adminRouter.delete(
+  '/admin/backups/:filename',
+  h(async (req, res) => {
+    const filename = String(req.params.filename ?? '');
+    deleteBackup(filename);
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.backup.deleted', { filename });
+    res.json({ ok: true });
   }),
 );

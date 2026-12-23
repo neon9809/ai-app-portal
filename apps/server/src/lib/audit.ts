@@ -27,7 +27,7 @@ export function audit(actor: string, ip: string | null | undefined, action: stri
 const DAY_MS = 86_400_000;
 const BATCH = 5000;
 
-function purgeBatched(table: string, column: string, olderThan: number): number {
+async function purgeBatched(table: string, column: string, olderThan: number): Promise<number> {
   const s = getSqlite();
   const stmt = s.prepare(
     `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${column} < ? LIMIT ?)`,
@@ -37,28 +37,28 @@ function purgeBatched(table: string, column: string, olderThan: number): number 
   do {
     changes = Number(stmt.run(olderThan, BATCH).changes);
     total += changes;
-    if (changes >= BATCH) setImmediate(() => {}); // 让出事件循环
+    if (changes >= BATCH) await new Promise<void>((r) => setImmediate(r)); // 真正让出事件循环
   } while (changes >= BATCH);
   return total;
 }
 
 /** 其他模块注册的附加清理任务（如验证码/废弃注册） */
-const extraPurges: Array<(now: number) => void> = [];
-export function registerPurgeTask(fn: (now: number) => void): void {
+const extraPurges: Array<(now: number) => void | Promise<void>> = [];
+export function registerPurgeTask(fn: (now: number) => void | Promise<void>): void {
   extraPurges.push(fn);
 }
 
 /** 清理过期：审计/登录尝试按保留期；会话/PoW/封禁按各自语义 */
-export function purgeExpired(now = Date.now()): void {
+export async function purgeExpired(now = Date.now()): Promise<void> {
   try {
     const retentionDays = getSettingInt('AUDIT_RETENTION_DAYS', 90);
-    purgeBatched('audit_logs', 'ts', now - retentionDays * DAY_MS);
-    purgeBatched('login_attempts', 'created_at', now - retentionDays * DAY_MS);
-    purgeBatched('sessions', 'expires_at', now - 7 * DAY_MS); // 过期会话多留 7 天供会话列表展示
-    purgeBatched('pow_challenges', 'expires_at', now);
-    purgeBatched('pow_tokens', 'expires_at', now);
-    purgeBatched('ip_bans', 'banned_until', now - 30 * DAY_MS); // 过期封禁留 30 天供查看累犯
-    for (const fn of extraPurges) fn(now);
+    await purgeBatched('audit_logs', 'ts', now - retentionDays * DAY_MS);
+    await purgeBatched('login_attempts', 'created_at', now - retentionDays * DAY_MS);
+    await purgeBatched('sessions', 'expires_at', now - 7 * DAY_MS); // 过期会话多留 7 天供会话列表展示
+    await purgeBatched('pow_challenges', 'expires_at', now);
+    await purgeBatched('pow_tokens', 'expires_at', now);
+    await purgeBatched('ip_bans', 'banned_until', now - 30 * DAY_MS); // 过期封禁留 30 天供查看累犯
+    for (const fn of extraPurges) await fn(now);
   } catch (err) {
     console.error('[audit] 清理失败:', err);
   }
@@ -68,8 +68,8 @@ let timer: NodeJS.Timeout | null = null;
 
 export function startPurgeLoop(): void {
   if (timer) return;
-  purgeExpired();
-  timer = setInterval(() => purgeExpired(), 3600_000);
+  void purgeExpired();
+  timer = setInterval(() => void purgeExpired(), 3600_000);
   timer.unref();
 }
 

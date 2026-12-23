@@ -9,7 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { api } from '../api/client';
 import { useQueryClient } from '@tanstack/react-query';
-import { useSession } from '../state/session';
+import { usePostAuthRedirect, useSession } from '../state/session';
 import { useStepUp, withStepUp } from '../components/StepUpModal';
 import { registerNewPasskey } from '../lib/mfaClient';
 
@@ -20,6 +20,7 @@ interface MfaStatusView {
 
 export function MfaSetupPage() {
   const navigate = useNavigate();
+  const redirect = usePostAuthRedirect();
   const qc = useQueryClient();
   const { me } = useSession();
   const [stepUpModal, ensureStepUp] = useStepUp();
@@ -153,7 +154,7 @@ export function MfaSetupPage() {
               </Card>
             </>
           ) : null}
-          <Button type="primary" block onClick={() => navigate('/')}>
+          <Button type="primary" block onClick={() => redirect({})}>
             我已保存，完成
           </Button>
         </>
@@ -207,7 +208,7 @@ export function MfaSetupPage() {
             ]}
           />
           {me && !forced ? (
-            <Button type="link" block onClick={() => navigate('/')}>
+            <Button type="link" block onClick={() => redirect({})}>
               跳过绑定
             </Button>
           ) : null}

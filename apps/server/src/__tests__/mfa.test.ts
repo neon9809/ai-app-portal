@@ -83,7 +83,7 @@ async function fullLogin(username: string, secret: string): Promise<string> {
   const cookie = cookieOf(login);
   const v = await jsonPost('/api/auth/mfa/login/totp', { token: await tokenFor(secret, 0) }, cookie);
   expect(v.status).toBe(200);
-  return cookie;
+  return cookieOf(v) || cookie;
 }
 
 beforeAll(async () => {

@@ -8,14 +8,16 @@
  * 必须先经审核流（G3）再放开可见性；完整隔离按 PRD G2 在容器形态补齐。
  * 子进程环境变量走白名单（见 SANDBOX_ENV_KEYS），宿主敏感配置不进沙箱。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { config } from '../config/index.js';
 import { getDb } from '../db/index.js';
 import { apps, users } from '../db/schema.js';
-import { appSiteDir } from '../gateway/staticApp.js';
+import { appCurrentCodeDir } from '../gateway/staticApp.js';
+import { appDataDir, appDbPath, appStorageDir, ensureAppDataDir } from './appReleases.js';
 import { signIdentity } from '../gateway/identity.js';
 import type { SessionUser } from '../types.js';
 import { getAppLlmProvision } from './llm.js';
@@ -25,9 +27,10 @@ import { envValues as appEnvValues } from './appEnv.js';
 import { pyDepsDir } from './pydeps.js';
 
 const PYTHON_BIN = process.env.PYTHON_BIN || 'python3';
-// src/lib → 根目录需上溯 4 级；Docker 内可用 AAP_RUNNER 覆盖为 /out/aap-sdk/... 
+// src/lib → 根目录需上溯 4 级；Docker 内可用 AAP_RUNNER 覆盖为 /out/aap-sdk/...
 const REPO_ROOT = path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '../../../../');
 const RUNNER = process.env.AAP_RUNNER || path.join(REPO_ROOT, 'packages', 'aap-sdk', 'aap_runtime', 'runner.py');
+const SDK_ROOT = path.resolve(path.dirname(RUNNER), '..');
 
 /**
  * 沙箱子进程环境白名单：只传 Python 运行所需的最小集合，绝不整体继承
@@ -51,8 +54,108 @@ const SANDBOX_ENV_KEYS = [
   'no_proxy',
 ];
 
+// ---------- bubblewrap + prlimit 沙箱文件系统与资源硬隔离（#22） ----------
+
+let probedIsolation: { bwrap: boolean; prlimit: boolean } | null = null;
+
+function probeIsolation(): { bwrap: boolean; prlimit: boolean } {
+  if (probedIsolation) return probedIsolation;
+  let bwrap = false;
+  let prlimit = false;
+  if (process.platform === 'linux') {
+    try {
+      const r = spawnSync('bwrap', ['--ro-bind', '/', '/', '--unshare-pid', '--die-with-parent', '--', '/bin/true'], {
+        timeout: 2000,
+        stdio: 'ignore',
+      });
+      bwrap = r.status === 0;
+    } catch {
+      bwrap = false;
+    }
+    try {
+      const p = spawnSync('prlimit', ['--version'], { timeout: 1000, stdio: 'ignore' });
+      prlimit = p.status === 0;
+    } catch {
+      prlimit = false;
+    }
+  }
+  probedIsolation = { bwrap, prlimit };
+  return probedIsolation;
+}
+
+export function sandboxIsolationStatus(): { mode: string; bwrap: boolean; prlimit: boolean; active: boolean } {
+  const mode = (process.env.SANDBOX_BWRAP || 'auto').trim().toLowerCase();
+  const p = probeIsolation();
+  const active = mode === 'off' ? false : mode === 'on' ? p.bwrap : p.bwrap;
+  return { mode, bwrap: p.bwrap, prlimit: p.prlimit, active };
+}
+
+/** 构造沙箱启动命令：Linux 且 bwrap 可用时隔离挂载命名空间（仅挂载只读系统/代码与本应用 appdata） */
+export function buildSandboxedCommand(
+  appId: string,
+  codeDir: string,
+  dataDir: string,
+  pyArgs: string[],
+): { command: string; args: string[]; isolated: boolean } {
+  const mode = (process.env.SANDBOX_BWRAP || 'auto').trim().toLowerCase();
+  const iso = probeIsolation();
+  if (mode === 'on' && !iso.bwrap) {
+    throw new Error('SANDBOX_BWRAP=on 但当前环境无法使用 bubblewrap（请检查是否安装 bwrap 及容器 userns 权限）');
+  }
+  const useBwrap = mode !== 'off' && iso.bwrap;
+  if (!useBwrap) {
+    return { command: PYTHON_BIN, args: pyArgs, isolated: false };
+  }
+
+  const bwrapArgs: string[] = ['--die-with-parent', '--unshare-pid', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'];
+  const roCandidates = [
+    '/usr',
+    '/lib',
+    '/lib64',
+    '/bin',
+    '/sbin',
+    '/etc/ssl',
+    '/etc/ca-certificates',
+    '/etc/resolv.conf',
+    '/etc/hosts',
+    '/etc/passwd',
+    '/etc/group',
+    '/etc/alternatives',
+  ];
+  for (const p of roCandidates) {
+    if (fs.existsSync(p)) {
+      bwrapArgs.push('--ro-bind', p, p);
+    }
+  }
+  // 只读挂载 aap-sdk 与可选预置 Python 框架目录
+  const realSdk = fs.existsSync(SDK_ROOT) ? fs.realpathSync(SDK_ROOT) : SDK_ROOT;
+  bwrapArgs.push('--ro-bind', realSdk, realSdk);
+  if (realSdk !== SDK_ROOT) bwrapArgs.push('--ro-bind', realSdk, SDK_ROOT);
+  const preinstalled = process.env.AAP_PREINSTALLED_PYTHONPATH;
+  if (preinstalled && fs.existsSync(preinstalled)) {
+    bwrapArgs.push('--ro-bind', preinstalled, preinstalled);
+  }
+  // 只读挂载本应用当前版本代码目录；可读写挂载仅本应用的 appdata/<appId>
+  const realCode = fs.existsSync(codeDir) ? fs.realpathSync(codeDir) : codeDir;
+  bwrapArgs.push('--ro-bind', realCode, realCode);
+  if (realCode !== codeDir) bwrapArgs.push('--ro-bind', realCode, codeDir);
+  const realData = fs.existsSync(dataDir) ? fs.realpathSync(dataDir) : dataDir;
+  bwrapArgs.push('--bind', realData, realData);
+  if (realData !== dataDir) bwrapArgs.push('--bind', realData, dataDir);
+  bwrapArgs.push('--chdir', codeDir, '--');
+
+  const innerCmd: string[] = [];
+  if (iso.prlimit) {
+    const maxMemMb = Math.max(256, Number(process.env.SANDBOX_MAX_MEM_MB || 1024) || 1024);
+    const maxBytes = maxMemMb * 1024 * 1024;
+    innerCmd.push('prlimit', `--as=${maxBytes}`, '--nproc=64', '--');
+  }
+  innerCmd.push(PYTHON_BIN, ...pyArgs);
+  return { command: 'bwrap', args: [...bwrapArgs, ...innerCmd], isolated: true };
+}
+
 export function packageEntryPath(appId: string, entry: string): string {
-  const root = appSiteDir(appId);
+  const root = appCurrentCodeDir(appId);
   const abs = path.resolve(root, entry || 'mod.py');
   const rel = path.relative(root, abs);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
@@ -78,7 +181,7 @@ export function loopbackPlatformPort(
 
 /**
  * 可选降权：容器形态可设 SANDBOX_UID / SANDBOX_GID，让沙箱 Python 进程以
- * 预建的非特权用户运行（需保证 DATA_DIR/appsites 对该 uid 可写）。
+ * 预建的非特权用户运行（需保证 DATA_DIR/appdata 对该 uid 可写）。
  * 未设置时不传 uid/gid（跟随宿主进程），开发机默认行为不变。
  */
 function sandboxSpawnUser(): { uid?: number; gid?: number } {
@@ -91,6 +194,7 @@ function sandboxSpawnUser(): { uid?: number; gid?: number } {
 }
 
 export function baseEnv(appId: string, extra: Record<string, string> = {}): Record<string, string> {
+  ensureAppDataDir(appId);
   const provision = getAppLlmProvision(appId);
   const env: Record<string, string> = {};
   for (const k of SANDBOX_ENV_KEYS) {
@@ -106,9 +210,8 @@ export function baseEnv(appId: string, extra: Record<string, string> = {}): Reco
     .where(eq(apps.id, appId))
     .get()?.passUser;
   const signSecret = passUser ? getSetting('AAP_SIGN_SECRET') : null;
-  // 包第三方依赖（声明制 v0.2.6，上传时装入 .deps）+ native/FPK 启动自检补装的
-  // 预置框架目录（AAP_PREINSTALLED_PYTHONPATH，start.sh 导出）：包进程 sys.path 前置，
-  // 目录不存在时无副作用
+  // 包第三方依赖（声明制 v0.2.6，上传时装入当前版本 .deps）+ native/FPK 启动自检补装的
+  // 预置框架目录（AAP_PREINSTALLED_PYTHONPATH，start.sh 导出）：包进程 sys.path 前置
   const preinstalled = process.env.AAP_PREINSTALLED_PYTHONPATH;
   const pythonPath = [preinstalled, pyDepsDir(appId)].filter(Boolean).join(path.delimiter);
   return {
@@ -118,9 +221,9 @@ export function baseEnv(appId: string, extra: Record<string, string> = {}): Reco
     ...(provision ? { AAP_TOKEN: provision.token } : {}),
     ...(signSecret ? { AAP_SIGN_SECRET: signSecret } : {}),
     PYTHONPATH: pythonPath,
-    AAP_PACKAGE_DIR: appSiteDir(appId),
-    AAP_DB_PATH: path.join(appSiteDir(appId), 'app.sqlite'),
-    AAP_STORAGE_DIR: path.join(appSiteDir(appId), 'storage'),
+    AAP_PACKAGE_DIR: appCurrentCodeDir(appId),
+    AAP_DB_PATH: appDbPath(appId),
+    AAP_STORAGE_DIR: appStorageDir(appId),
     // 包声明的环境变量/机密（manifest.env，app_env_vars 解密；保留名已在上传时拒声明，
     // 覆盖不了上面的平台键。放 extra 之前：平台键优先级恒高于包声明）
     ...appEnvValues(appId),
@@ -180,24 +283,23 @@ function runInvokedOnce(
   const started = Date.now();
   const timeoutMs = opts.timeoutMs ?? 30_000;
   return new Promise((resolve) => {
-    const child = spawn(
-      PYTHON_BIN,
-      [RUNNER, 'run'],
-      {
-        cwd: appSiteDir(appId),
-        env: baseEnv(appId, {
-          AAP_MODE: 'run',
-          AAP_MOD_PATH: packageEntryPath(appId, entry),
-          AAP_RUN_ID: randomId(),
-          AAP_USER_ID: opts.userId !== null ? String(opts.userId) : '',
-          AAP_DEBUG: '0',
-          ...(opts.platformBase ? { AAP_PLATFORM: opts.platformBase } : {}),
-          ...identityEnv(appId, opts.userId),
-        }),
-        stdio: ['pipe', 'pipe', 'pipe'],
-        ...sandboxSpawnUser(),
-      },
-    );
+    const codeDir = appCurrentCodeDir(appId);
+    const dataDir = ensureAppDataDir(appId);
+    const cmd = buildSandboxedCommand(appId, codeDir, dataDir, [RUNNER, 'run']);
+    const child = spawn(cmd.command, cmd.args, {
+      cwd: codeDir,
+      env: baseEnv(appId, {
+        AAP_MODE: 'run',
+        AAP_MOD_PATH: packageEntryPath(appId, entry),
+        AAP_RUN_ID: randomId(),
+        AAP_USER_ID: opts.userId !== null ? String(opts.userId) : '',
+        AAP_DEBUG: '0',
+        ...(opts.platformBase ? { AAP_PLATFORM: opts.platformBase } : {}),
+        ...identityEnv(appId, opts.userId),
+      }),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...sandboxSpawnUser(),
+    });
 
     // 输出捕获上限：包内死循环 print 不再无限吃内存（超出部分丢弃）
     const MAX_CAPTURE = 512 * 1024;
@@ -390,21 +492,20 @@ export async function ensurePersistent(
   }
   // 全局上限（与复查点同步执行、其间无 await，无超限竞态）：腾不出位 → 503
   if (!makeRoomForPersistent()) return null;
-  const proc = spawn(
-    PYTHON_BIN,
-    [RUNNER, 'serve'],
-    {
-      cwd: appSiteDir(appId),
-      env: baseEnv(appId, {
-        AAP_MODE: 'serve',
-        AAP_MOD_PATH: packageEntryPath(appId, entry),
-        AAP_RUN_ID: randomId(),
-        PORT: String(port),
-      }),
-      stdio: 'ignore',
-      ...sandboxSpawnUser(),
-    },
-  );
+  const codeDir = appCurrentCodeDir(appId);
+  const dataDir = ensureAppDataDir(appId);
+  const cmd = buildSandboxedCommand(appId, codeDir, dataDir, [RUNNER, 'serve']);
+  const proc = spawn(cmd.command, cmd.args, {
+    cwd: codeDir,
+    env: baseEnv(appId, {
+      AAP_MODE: 'serve',
+      AAP_MOD_PATH: packageEntryPath(appId, entry),
+      AAP_RUN_ID: randomId(),
+      PORT: String(port),
+    }),
+    stdio: 'ignore',
+    ...sandboxSpawnUser(),
+  });
   const entry_: PersistentProc = { proc, port, lastUsed: Date.now(), restarts: startRestarts };
   persistent.set(appId, entry_);
 

@@ -12,21 +12,23 @@ import fs, { statfsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import express, { Router } from 'express';
 import { and, eq, sql } from 'drizzle-orm';
-import { getDb } from '../db/index.js';
+import { getDb, getSqlite } from '../db/index.js';
 import { appRuns, apps } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
 import { requireAdmin, requireAuth } from '../lib/auth.js';
-import { canAccess } from '../gateway/registry.js';
-import { appSiteDir } from '../gateway/staticApp.js';
-import { loopbackPlatformPort, runInvoked } from '../lib/sandbox.js';
-import { ensureAutoProvisionedToken } from '../lib/llm.js';
+import { canAccess, getAcl, setAcl } from '../gateway/registry.js';
+import { loopbackPlatformPort, runInvoked, stopPersistentFor } from '../lib/sandbox.js';
 import { config } from '../config/index.js';
-import { storePackageFiles, validateManifest, parseEnvSpec, type ManifestEnvVar } from '../gateway/staticApp.js';
-import { checkPackageSignature, type SignatureCheck, type SignatureObj } from '../lib/signing.js';
+import { parseEnvSpec, type ManifestEnvVar } from '../gateway/staticApp.js';
+import {
+  activateLatestReleaseOnApprove,
+  deployPackageRelease,
+  listAppReleases,
+  rollbackAppRelease,
+} from '../lib/appReleases.js';
 import { audit } from '../lib/audit.js';
 import { encryptSecret, decryptSecret } from '../lib/cryptoSecrets.js';
 import { missingRequiredEnv } from '../lib/appEnv.js';
-import { stopPersistentFor } from '../lib/sandbox.js';
 import { getSettingInt } from '../lib/settings.js';
 import { appEnvVars } from '../db/schema.js';
 
@@ -322,101 +324,22 @@ appsRunRouter.post(
       throw new HttpError(400, 'INVALID_PACKAGE', '包内容不是合法的 base64');
     }
 
-    // 解压与 manifest 校验只发生在临时目录；正式目录的任何写入/删除
-    // 都必须等到归属校验之后（否则任何人可用同名包清空他人应用文件）。
-    // 临时目录按请求唯一命名：并发提交共用固定目录会互踩。
-    let rawManifest: Record<string, unknown>;
-    let manifest: ReturnType<typeof validateManifest>;
-    let signatureCheck: SignatureCheck;
-    const tmpDir = `submit_tmp_${randomBytes(8).toString('hex')}`;
-    try {
-      const r = storePackageFiles(tmpDir, zipBuf);
-      rawManifest = r.manifest;
-      manifest = validateManifest(r.manifest);
-      signatureCheck = checkPackageSignature(r.entries, r.signature as SignatureObj | null);
-    } catch (err) {
-      fs.rmSync(appSiteDir(tmpDir), { recursive: true, force: true });
-      throw new HttpError(400, 'PACKAGE_INVALID', err instanceof Error ? err.message : '包校验失败');
-    }
-    if (signatureCheck.status === 'invalid') {
-      // 签名与内容不符 = 包被篡改/损坏，硬拒（G4）
-      fs.rmSync(appSiteDir(tmpDir), { recursive: true, force: true });
-      throw new HttpError(400, 'PACKAGE_TAMPERED', `包签名校验失败：${signatureCheck.reason ?? '签名无效'}`);
-    }
-    // 官方签名（信任公钥命中）→ 免审：直接置 approved（G4）
-    const reviewStatus = signatureCheck.status === 'verified' ? 'approved' : 'none';
-
-    const now = Date.now();
-    const existing = getDb().select().from(apps).where(eq(apps.id, manifest.name)).get();
-    if (existing) {
-      // 版本更新：仅归属者或管理员；视为重新审核（verified 免审直接 approved）
-      const isOwner = existing.ownerUserId === req.user!.id;
-      if (!isOwner && req.user!.role !== 'admin') {
-        fs.rmSync(appSiteDir(tmpDir), { recursive: true, force: true });
-        throw new HttpError(409, 'APP_EXISTS', '同名应用已存在');
-      }
-      const pending = signatureCheck.status !== 'verified';
-      const to = appSiteDir(manifest.name);
-      fs.rmSync(to, { recursive: true, force: true });
-      fs.renameSync(appSiteDir(tmpDir), to);
-      getDb()
-        .update(apps)
-        .set({
-          description: String(rawManifest.description ?? existing.description),
-          // 新包字段优先，旧 manifest 仅补足校验器不感知的字段（如 description）
-          manifestJson: JSON.stringify({ ...(safeParse(existing.manifestJson) || {}), ...rawManifest, ...manifest }),
-          signatureStatus: signatureCheck.status,
-          reviewStatus: pending ? 'pending' : 'approved',
-          // 审核门禁（P1-6）：非私有应用推未审新版先下线，待审通过恢复
-          // （approve 置 enabled=true），杜绝未审代码对他人即时生效
-          ...(pending && existing.visibility !== 'private' ? { enabled: false } : {}),
-          submittedAt: now,
-          updatedAt: now,
-        })
-        .where(eq(apps.id, manifest.name))
-        .run();
-      audit(`user:${req.user!.id}`, req.clientIp ?? null, 'app.package.update', {
-        name: manifest.name,
-        signature: signatureCheck.status,
-      });
-      res.json({ ok: true, id: manifest.name, review: pending ? 'pending' : 'approved' });
-      return;
-    }
-
-    const to = appSiteDir(manifest.name);
-    fs.rmSync(to, { recursive: true, force: true });
-    fs.renameSync(appSiteDir(tmpDir), to);
-
-    const isHtml = manifest.type === 'html';
-    getDb()
-      .insert(apps)
-      .values({
-        id: manifest.name,
-        name: manifest.displayName,
-        description: String(rawManifest.description ?? ''),
-        category: '用户提交',
-        visibility: 'private', // 用户自建默认仅自己可见（G3）
-        kind: isHtml ? 'html' : 'package',
-        ownerUserId: req.user!.id,
-        passUser: manifest.capabilities.includes('llm'),
-        upstream: '',
-        manifestJson: JSON.stringify({ ...rawManifest, ...manifest }),
-        signatureStatus: signatureCheck.status,
-        runtimeMode: manifest.type === 'python' ? manifest.runtime : null,
-        reviewStatus, // verified = 官方签名免审（G4）
-        enabled: true, // 私有即可用（G4：上传 → 校验 → 私有可用）
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    ensureAutoProvisionedToken(manifest.name);
-    audit(`user:${req.user!.id}`, req.clientIp ?? null, 'app.package.submit', {
-      name: manifest.name,
-      type: manifest.type,
-      capabilities: manifest.capabilities,
-      signature: signatureCheck.status,
+    // 解压与 manifest 校验、依赖安装与多版本原子切换统一收敛在 deployPackageRelease
+    const deployed = await deployPackageRelease({
+      zipBuf,
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      actorLabel: `user:${req.user!.id}`,
+      ip: req.clientIp ?? null,
+      channel: 'user',
     });
-    res.json({ ok: true, id: manifest.name, review: reviewStatus });
+    res.json({
+      ok: true,
+      id: deployed.appId,
+      releaseId: deployed.releaseId,
+      activated: deployed.activated,
+      review: deployed.reviewStatus,
+    });
   }),
 );
 
@@ -428,6 +351,40 @@ function safeParse(v: string | null): Record<string, unknown> | null {
     return null;
   }
 }
+
+// ---------- 版本历史与一键回滚（Batch 3） ----------
+
+appsRunRouter.get(
+  '/apps/:id/releases',
+  requireAuth,
+  h(async (req, res) => {
+    const id = String(req.params.id);
+    const app = loadApp(id);
+    if (!app) throw new HttpError(404, 'APP_NOT_FOUND', '应用不存在');
+    if (req.user!.role !== 'admin' && app.ownerUserId !== req.user!.id) {
+      throw new HttpError(403, 'FORBIDDEN', '只有应用归属者或管理员可查看版本历史');
+    }
+    res.json({ releases: listAppReleases(id) });
+  }),
+);
+
+appsRunRouter.post(
+  '/apps/:id/rollback',
+  requireAuth,
+  h(async (req, res) => {
+    const id = String(req.params.id);
+    const body = (req.body ?? {}) as { releaseId?: string };
+    const releaseId = String(body.releaseId ?? '').trim();
+    if (!releaseId) throw new HttpError(400, 'INVALID_RELEASE', '请指定要回滚的版本 ID');
+    const result = rollbackAppRelease(id, releaseId, {
+      id: req.user!.id,
+      role: req.user!.role,
+      label: `${req.user!.kind}:${req.user!.id}`,
+      ip: req.clientIp ?? null,
+    });
+    res.json({ ok: true, ...result });
+  }),
+);
 
 // ---------- 我的应用（归属者视角） ----------
 
@@ -503,35 +460,83 @@ appsRunRouter.get(
       .orderBy(sql`submitted_at DESC`)
       .all();
     res.json({
-      pending: rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        description: r.description,
-        ownerUserId: r.ownerUserId,
-        visibility: r.visibility,
-        manifest: safeParse(r.manifestJson),
-        submittedAt: r.submittedAt,
-      })),
+      pending: rows.map((r) => {
+        const acl = getAcl(r.id);
+        return {
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          ownerUserId: r.ownerUserId,
+          visibility: r.visibility,
+          allowGroupIds: acl.allowGroupIds,
+          allowUserIds: acl.allowUserIds,
+          manifest: safeParse(r.manifestJson),
+          submittedAt: r.submittedAt,
+        };
+      }),
     });
   }),
 );
+
+const REVIEW_VISIBILITIES = new Set(['public', 'login', 'restricted', 'private']);
 
 appsRunRouter.post(
   '/admin/review/:id/approve',
   requireAdmin,
   h(async (req, res) => {
-    const body = (req.body ?? {}) as { visibility?: string };
+    const body = (req.body ?? {}) as {
+      visibility?: string;
+      allowGroupIds?: number[];
+      allowUserIds?: number[];
+      allowedGroupIds?: number[];
+      allowedUserIds?: number[];
+    };
     const id = String(req.params.id);
     const app = loadApp(id);
     if (!app) throw new HttpError(404, 'APP_NOT_FOUND', '应用不存在');
-    const visibility = body.visibility ?? 'public';
-    getDb()
-      .update(apps)
-      .set({ reviewStatus: 'approved', reviewNote: null, enabled: true, updatedAt: Date.now(), ...(body.visibility ? { visibility } : {}) })
-      .where(eq(apps.id, id))
-      .run();
-    audit(`admin:${req.user!.id}`, req.clientIp ?? null, 'app.review.approved', { appId: id, visibility });
-    res.json({ ok: true });
+    if (body.visibility !== undefined && !REVIEW_VISIBILITIES.has(body.visibility)) {
+      throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/restricted/private');
+    }
+    const visibility = body.visibility ?? app.visibility;
+    const currentAcl = getAcl(id);
+    const hasAclPatch =
+      body.allowGroupIds !== undefined ||
+      body.allowUserIds !== undefined ||
+      body.allowedGroupIds !== undefined ||
+      body.allowedUserIds !== undefined;
+    const nextAcl = {
+      allowGroupIds: body.allowGroupIds ?? body.allowedGroupIds ?? currentAcl.allowGroupIds,
+      allowUserIds: body.allowUserIds ?? body.allowedUserIds ?? currentAcl.allowUserIds,
+    };
+    if (visibility === 'restricted' && nextAcl.allowGroupIds.length === 0 && nextAcl.allowUserIds.length === 0) {
+      throw new HttpError(400, 'ACL_EMPTY', '指定可见模式必须至少选择一个授权分组或账号');
+    }
+
+    const tx = getSqlite().transaction(() => {
+      getDb()
+        .update(apps)
+        .set({
+          reviewStatus: 'approved',
+          reviewNote: null,
+          enabled: true,
+          visibility,
+          updatedAt: Date.now(),
+        })
+        .where(eq(apps.id, id))
+        .run();
+      if (hasAclPatch || visibility === 'restricted') {
+        setAcl(id, nextAcl);
+      }
+    });
+    tx();
+    const activatedRelease = activateLatestReleaseOnApprove(id);
+    audit(`admin:${req.user!.id}`, req.clientIp ?? null, 'app.review.approved', {
+      appId: id,
+      visibility,
+      ...(activatedRelease ? { activatedRelease } : {}),
+      ...(visibility === 'restricted' ? nextAcl : {}),
+    });
+    res.json({ ok: true, visibility, ...(activatedRelease ? { activatedRelease } : {}) });
   }),
 );
 

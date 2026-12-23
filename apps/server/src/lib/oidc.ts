@@ -54,13 +54,16 @@ export function oidcAdminSubjects(): string[] {
     .filter(Boolean);
 }
 
-/** 生成授权跳转 URL（PKCE + state/nonce 入库，10 分钟有效） */
+import { sanitizeNextPath } from '@aap/shared';
+
+/** 生成授权跳转 URL（PKCE + state/nonce 入库，10 分钟有效；绑定站内安全 next_path） */
 export async function buildLoginRedirect(req: Request): Promise<string> {
   if (!oidcEnabled()) throw new HttpError(403, 'OIDC_DISABLED', 'OIDC 登录未配置');
   const client = await getClient(req);
   const state = randomBytes(16).toString('hex');
   const nonce = randomBytes(16).toString('hex');
   const codeVerifier = randomBytes(32).toString('hex');
+  const nextPath = sanitizeNextPath(typeof req.query.next === 'string' ? req.query.next : null);
   getDb()
     .insert(oidcStates)
     .values({
@@ -68,6 +71,7 @@ export async function buildLoginRedirect(req: Request): Promise<string> {
       nonce,
       codeVerifier,
       ip: req.clientIp ?? null,
+      nextPath,
       createdAt: Date.now(),
       expiresAt: Date.now() + 10 * 60_000,
     })
@@ -89,9 +93,10 @@ export interface OidcProfile {
   subject: string;
   email: string | null;
   name: string;
+  nextPath: string | null;
 }
 
-/** 回调校验（state 一次性 + nonce + PKCE）→ 用户资料 */
+/** 回调校验（state 一次性 + nonce + PKCE）→ 用户资料 + nextPath */
 export async function exchangeCallback(
   req: Request,
   query: { code?: string; state?: string },
@@ -120,6 +125,7 @@ export async function exchangeCallback(
     subject,
     email: userinfo.email ?? null,
     name: userinfo.name || userinfo.preferred_username || userinfo.email || subject,
+    nextPath: sanitizeNextPath(row.nextPath),
   };
 }
 

@@ -2,15 +2,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { config } from '../config/index.js';
+import { _resetMasterKeyForTest, initMasterKey } from '../lib/cryptoSecrets.js';
 import { closeDb, initDb } from '../db/index.js';
 import { seedSettings } from '../lib/settings.js';
 import { createSession } from '../lib/session.js';
 
 const MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../drizzle');
 
-/** 每个测试文件一次：临时库 + 迁移 + 默认种子（vitest forks 隔离模块图） */
+/** 每个测试文件一次：临时目录 + 隔离 dataDir/master.key + 迁移 + 默认种子（vitest forks 隔离模块图） */
 export function setupTestDb(opts?: { seed?: boolean }): { dir: string; file: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aap-t-'));
+  (config as { dataDir: string }).dataDir = dir;
+  _resetMasterKeyForTest();
+  initMasterKey(dir);
   const file = path.join(dir, 't.db');
   initDb({ file, migrationsDir: MIGRATIONS_DIR });
   if (opts?.seed !== false) seedSettings();
@@ -19,6 +24,7 @@ export function setupTestDb(opts?: { seed?: boolean }): { dir: string; file: str
 
 export function teardownTestDb(dir: string): void {
   closeDb();
+  _resetMasterKeyForTest();
   fs.rmSync(dir, { recursive: true, force: true });
 }
 

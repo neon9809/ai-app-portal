@@ -19,6 +19,28 @@ export function appSiteDir(appId: string): string {
   return path.join(config.dataDir, 'appsites', appId);
 }
 
+/** 解析当前生效的代码目录（current 软链 → .current 指针 → 旧扁平目录兜底） */
+export function appCurrentCodeDir(appId: string): string {
+  const siteDir = appSiteDir(appId);
+  const linkPath = path.join(siteDir, 'current');
+  try {
+    const st = fs.lstatSync(linkPath);
+    if (st.isSymbolicLink() || st.isDirectory()) return fs.realpathSync(linkPath);
+  } catch {
+    /* fallback to pointer */
+  }
+  try {
+    const relId = fs.readFileSync(path.join(siteDir, '.current'), 'utf8').trim();
+    if (relId) {
+      const target = path.join(siteDir, 'releases', relId);
+      if (fs.existsSync(target)) return target;
+    }
+  } catch {
+    /* fallback to flat siteDir */
+  }
+  return siteDir;
+}
+
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
@@ -40,28 +62,15 @@ const MIME: Record<string, string> = {
 
 /** 写入托管应用的入口 HTML（简单 HTML 页接入） */
 export function writeHtmlApp(appId: string, html: string): void {
-  const dir = appSiteDir(appId);
+  const dir = appCurrentCodeDir(appId);
   fs.mkdirSync(dir, { recursive: true });
-  relaxDirForSandbox(dir);
   fs.writeFileSync(path.join(dir, 'index.html'), html, 'utf8');
 }
 
-/** 沙箱降权启用时（SANDBOX_UID），包目录须允许沙箱 uid 在其中创建 storage/ 与
- *  app.sqlite（runner 以沙箱 uid 自建这两者）。容器内仅 root 与 aap(10001) 两个
- *  uid，0777 的放宽面只在容器内部；未启用降权的部署保持默认 0755。 */
-function relaxDirForSandbox(dir: string): void {
-  if (!process.env.SANDBOX_UID) return;
-  try {
-    fs.chmodSync(dir, 0o777);
-  } catch {
-    /* 尽力而为：失败时降权沙箱将无法写入该包，运行报错可见 */
-  }
-}
-
-/** 解压 .neon-aap（html 包）到托管目录，返回解出的文件数与签名材料。
+/** 解压 .neon-aap 到指定目标目录，返回解出的文件数与签名材料。
  *  entries 不含 signature.json（供规范化摘要计算）；signature 为包内自带签名（可能为 null）。 */
-export function storePackageFiles(
-  appId: string,
+export function storePackageFilesToDir(
+  dir: string,
   zipBuffer: Buffer,
 ): {
   files: number;
@@ -74,9 +83,7 @@ export function storePackageFiles(
   type ZipEntry = { entryName: string; isError: boolean; getData: () => Buffer; header?: { size?: number } };
   const AdmZip = req('adm-zip') as new (b: Buffer) => { getEntries(): ZipEntry[] };
   const zip = new AdmZip(zipBuffer);
-  const dir = appSiteDir(appId);
   fs.mkdirSync(dir, { recursive: true });
-  relaxDirForSandbox(dir);
   let files = 0;
   let manifest: Record<string, unknown> | null = null;
   let signature: Record<string, unknown> | null = null;
@@ -138,6 +145,19 @@ export function storePackageFiles(
     throw new Error('包内缺少 manifest.json');
   }
   return { files, manifest, entries, signature };
+}
+
+/** 解压 .neon-aap 到 appsites/<appId>（供预览与兼容旧单测使用） */
+export function storePackageFiles(
+  appId: string,
+  zipBuffer: Buffer,
+): {
+  files: number;
+  manifest: Record<string, unknown>;
+  entries: Array<{ name: string; content: Buffer }>;
+  signature: Record<string, unknown> | null;
+} {
+  return storePackageFilesToDir(appSiteDir(appId), zipBuffer);
 }
 
 // ---------- manifest.env：应用环境变量 / 机密声明（G6） ----------
@@ -340,17 +360,18 @@ export function stripRawPrefix(sub: string): string {
 
 /** 沙箱外壳页：iframe sandbox 承载包内容，统一页面元素挂在外壳层（包代码不可触碰） */
 export function serveSandboxShell(res: Response, appId: string, sub: string): void {
+  const base = config.gatewayPrefix ?? '';
   const enc = stripRawPrefix(sub)
     .split('/')
     .filter((s) => s.length > 0)
     .map((s) => encodeURIComponent(s))
     .join('/');
-  const target = `/app/${encodeURIComponent(appId)}/raw/${enc}`;
+  const target = `${base}/app/${encodeURIComponent(appId)}/raw/${enc}`;
   const html =
     `<!doctype html><html><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<style>html,body{margin:0;height:100%;background:#fff}iframe{border:0;width:100%;height:100%}</style>` +
-    `<script src="/portal-chrome.js" data-aap-app="${encodeURIComponent(appId)}" defer></script>` +
+    `<script src="${base}/portal-chrome.js" data-aap-app="${encodeURIComponent(appId)}" data-aap-base="${base}" defer></script>` +
     `</head><body>` +
     `<iframe sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-pointer-lock" ` +
     `referrerpolicy="no-referrer" src="${target}" title="app"></iframe></body></html>`;
@@ -374,7 +395,7 @@ export function serveHtmlApp(req: Request, res: Response, app: AppRow, sub: stri
   }
 
   const rel = (sub || 'index.html').replace(/^\/+/, '');
-  const root = appSiteDir(app.id);
+  const root = appCurrentCodeDir(app.id);
   const abs = path.resolve(root, rel);
   // 越界判断必须含路径分隔符语义（relative 非 ../ 开头且非绝对），
   // 裸 startsWith(root) 会被 "..%2F<兄弟目录>" 形式绕过（跨用户读文件，已实测）
@@ -398,7 +419,7 @@ export function serveHtmlApp(req: Request, res: Response, app: AppRow, sub: stri
   }
 
   // SPA 类条目回退到 index.html
-  const indexPath = path.join(appSiteDir(app.id), 'index.html');
+  const indexPath = path.join(root, 'index.html');
   if (fs.existsSync(indexPath)) {
     const html = fs.readFileSync(indexPath, 'utf8');
     res.type('html').send(noChrome ? html : injectChrome(html, app.id));
@@ -407,52 +428,17 @@ export function serveHtmlApp(req: Request, res: Response, app: AppRow, sub: stri
   res.status(404).type('html').send('Not Found');
 }
 
-/** 统一页面元素注入：右上角悬浮条（应用门户 / 个人中心 / 退出登录） */
+/** 统一页面元素注入：右上角悬浮条（门户 / 切换应用 / 余额 / 个人中心 / 退出登录） */
 export function injectChrome(html: string, appId: string): string {
-  const tag = `<script src="/portal-chrome.js" data-aap-app="${encodeURIComponent(appId)}" defer></script>`;
+  const base = config.gatewayPrefix ?? '';
+  const tag = `<script src="${base}/portal-chrome.js" data-aap-app="${encodeURIComponent(appId)}" data-aap-base="${base}" defer></script>`;
   if (html.includes('/portal-chrome.js')) return html; // 幂等
   if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${tag}</body>`);
   return tag + html;
 }
 
-/** /portal-chrome.js 静态内容（小而自包含；会话态运行时拉取） */
+/** /portal-chrome.js 静态内容（纯原生 DOM，零外部依赖，体积 < 4KB） */
 export function portalChromeJs(): string {
-  return `(function(){
-  if (window.__aapChrome) return;
-  window.__aapChrome = true;
-  var style = document.createElement('style');
-  style.textContent = [
-    '#aap-chrome{position:fixed;top:10px;right:10px;z-index:2147483000;display:flex;gap:6px;',
-    'align-items:center;background:rgba(255,255,255,.92);border:1px solid rgba(0,0,0,.08);',
-    'border-radius:999px;padding:4px 8px;font:12px/1.6 system-ui,-apple-system,sans-serif;',
-    'box-shadow:0 2px 8px rgba(0,0,0,.12)}',
-    '#aap-chrome a{color:#1E5AA8;text-decoration:none;padding:2px 8px;border-radius:999px;white-space:nowrap}',
-    '#aap-chrome a:hover{background:rgba(30,90,168,.1)}',
-    '#aap-chrome .aap-user{color:#666;padding:0 4px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-    '@media (max-width:520px){#aap-chrome .aap-user{display:none}}'
-  ].join('');
-  document.head.appendChild(style);
-  var bar = document.createElement('div');
-  bar.id = 'aap-chrome';
-  var back = encodeURIComponent(location.pathname + location.search);
-  bar.innerHTML =
-    '<a href="/">应用门户</a>' +
-    '<a href="/account">个人中心</a>' +
-    '<span class="aap-user" id="aap-chrome-user"></span>' +
-    '<a href="/api/auth/logout?next=' + back + '" id="aap-chrome-logout" style="display:none">退出登录</a>';
-  document.body.appendChild(bar);
-  fetch('/api/auth/me', { credentials: 'include' })
-    .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (me) {
-      if (me && me.user && me.authState === 'full') {
-        document.getElementById('aap-chrome-user').textContent = me.user.name;
-        document.getElementById('aap-chrome-logout').style.display = '';
-      } else {
-        var lo = document.getElementById('aap-chrome-logout');
-        if (lo) lo.remove();
-      }
-    })
-    .catch(function () {});
-})();`;
+  return `(function(){if(window.__aapChrome)return;window.__aapChrome=true;var d=document,sc=d.currentScript||d.querySelector('script[data-aap-base]'),base=(sc&&sc.getAttribute('data-aap-base'))||'',cur=(sc&&sc.getAttribute('data-aap-app'))||'',nf=window.__aapNativeFetch||window.fetch.bind(window),el=function(t){return d.createElement(t);},st=el('style');st.textContent='#aap-chrome{position:fixed;top:10px;right:10px;z-index:2147483000;display:flex;gap:4px;align-items:center;background:rgba(255,255,255,.94);border:1px solid rgba(0,0,0,.1);border-radius:999px;padding:4px 8px;font:12px/1.5 system-ui,-apple-system,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.12);color:#222}#aap-chrome a,#aap-chrome button{color:#1E5AA8;background:none;border:0;text-decoration:none;padding:2px 7px;border-radius:999px;white-space:nowrap;cursor:pointer;font:inherit}#aap-chrome a:hover,#aap-chrome button:hover{background:rgba(30,90,168,.1)}#aap-chrome .aap-bal{background:#eef5ff;color:#1E5AA8;font-weight:600}#aap-chrome .aap-bal.low{background:#fff1eb;color:#d4380d}#aap-chrome .aap-user{color:#666;padding:0 4px;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#aap-chrome-menu{position:fixed;top:44px;right:10px;z-index:2147483001;min-width:180px;max-height:300px;overflow:auto;background:#fff;border:1px solid rgba(0,0,0,.12);border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.15);padding:4px;display:none;font:13px/1.5 system-ui,sans-serif}#aap-chrome-menu a{display:block;padding:6px 10px;border-radius:6px;color:#222;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#aap-chrome-menu a:hover{background:#f0f5ff;color:#1E5AA8}#aap-chrome-menu a.cur{font-weight:600;color:#1E5AA8}@media(max-width:600px){#aap-chrome .aap-user{display:none}}';d.head.appendChild(st);var bar=el('div');bar.id='aap-chrome';var mkA=function(t,h,c){var a=el('a');a.textContent=t;a.href=h;if(c)a.className=c;return a;},mkB=function(t,i){var b=el('button');b.type='button';b.textContent=t;if(i)b.id=i;return b;};bar.appendChild(mkA('应用门户',base+'/'));var sw=mkB('切换应用 ▾','aap-chrome-sw');sw.style.display='none';bar.appendChild(sw);var bal=mkA('',base+'/account?tab=billing','aap-bal');bal.style.display='none';bar.appendChild(bal);bar.appendChild(mkA('个人中心',base+'/account'));var us=el('span');us.className='aap-user';us.id='aap-chrome-user';bar.appendChild(us);var lo=mkB('退出登录','aap-chrome-logout');lo.style.display='none';bar.appendChild(lo);var menu=el('div');menu.id='aap-chrome-menu';d.body.appendChild(bar);d.body.appendChild(menu);sw.onclick=function(e){e.stopPropagation();menu.style.display=menu.style.display==='block'?'none':'block';};d.addEventListener('click',function(){menu.style.display='none';});lo.onclick=function(){lo.disabled=true;lo.textContent='退出中…';nf(base+'/api/auth/logout',{method:'POST',credentials:'include'}).then(function(r){if(r.ok){try{new BroadcastChannel('aap-auth').postMessage({type:'logout'});}catch(e){}location.replace(base+'/login');}else{lo.disabled=false;lo.textContent='退出登录';}}).catch(function(){lo.disabled=false;lo.textContent='退出登录';});};nf(base+'/api/portal/chrome-context',{credentials:'include',headers:{'X-AAP-Background':'1'}}).then(function(r){return r.ok?r.json():null;}).then(function(c){if(!c||!c.user)return;us.textContent=c.user.name||'';lo.style.display='';if(typeof c.tokenBalance==='number'){bal.textContent='额度 '+c.tokenBalance.toLocaleString();bal.title=c.lowBalance?'余额偏低，点击充值':'剩余额度';if(c.lowBalance)bal.classList.add('low');bal.style.display='';}if(Array.isArray(c.recentApps)&&c.recentApps.length){sw.style.display='';c.recentApps.forEach(function(a){menu.appendChild(mkA(a.name,a.targetUrl,a.id===cur?'cur':''));});}}).catch(function(){});})();`;
 }
 

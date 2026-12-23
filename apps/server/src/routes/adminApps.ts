@@ -13,15 +13,14 @@ import { apps, llmAppTokens } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
 import { requireAdmin } from '../lib/auth.js';
 import { isSlug, idConflictsWithGatewayPrefix, listApps, findApp, getAcl, setAcl } from '../gateway/registry.js';
-import { writeHtmlApp, storePackageFiles, validateManifest, appSiteDir } from '../gateway/staticApp.js';
-import { checkPackageSignature, type SignatureCheck, type SignatureObj } from '../lib/signing.js';
-import { ensureAutoProvisionedToken } from '../lib/llm.js';
+import { writeHtmlApp, storePackageFiles, validateManifest, appSiteDir, appCurrentCodeDir } from '../gateway/staticApp.js';
+import { checkPackageSignature, type SignatureObj } from '../lib/signing.js';
 import { encryptSecret } from '../lib/cryptoSecrets.js';
 import { getSettingBool, getSetting } from '../lib/settings.js';
 import { audit } from '../lib/audit.js';
 import { probeAll } from '../gateway/health.js';
 import { stopPersistentFor } from '../lib/sandbox.js';
-import { installPyDeps } from '../lib/pydeps.js';
+import { deployPackageRelease } from '../lib/appReleases.js';
 
 export const adminAppsRouter = Router();
 
@@ -44,9 +43,17 @@ interface AppPayload {
   html?: string;
   allowedGroupIds?: number[];
   allowedUserIds?: number[];
+  allowGroupIds?: number[];
+  allowUserIds?: number[];
 }
 
 const VISIBILITIES = new Set(['public', 'login', 'restricted', 'private']);
+
+function ensureRestrictedAcl(visibility: string, allowGroupIds: number[], allowUserIds: number[]): void {
+  if (visibility === 'restricted' && allowGroupIds.length === 0 && allowUserIds.length === 0) {
+    throw new HttpError(400, 'ACL_EMPTY', '指定可见模式必须至少选择一个授权分组或账号');
+  }
+}
 
 /** 内网/本机地址校验（字面量；DNS 主机名可用高级设置放开） */
 export function isInternalUpstream(hostname: string): boolean {
@@ -130,9 +137,13 @@ adminAppsRouter.post(
       if (!body.upstream) throw new HttpError(400, 'INVALID_UPSTREAM', '请填写上游地址');
       parseUpstream(body.upstream);
     }
-    if (body.visibility && !VISIBILITIES.has(body.visibility)) {
-      throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/member');
+    const visibility = (body.visibility as string) ?? 'login';
+    if (!VISIBILITIES.has(visibility)) {
+      throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/restricted/private');
     }
+    const allowGroupIds = body.allowedGroupIds ?? body.allowGroupIds ?? [];
+    const allowUserIds = body.allowedUserIds ?? body.allowUserIds ?? [];
+    ensureRestrictedAcl(visibility, allowGroupIds, allowUserIds);
 
     const now = Date.now();
     getDb()
@@ -143,7 +154,7 @@ adminAppsRouter.post(
         description: body.description?.trim() ?? '',
         icon: body.icon ?? null,
         category: body.category?.trim() || '未分类',
-        visibility: (body.visibility as string) ?? 'login',
+        visibility,
         kind: (body.kind as string) ?? 'upstream',
         ownerUserId: req.user!.id,
         passUser: body.passUser ?? false,
@@ -155,7 +166,7 @@ adminAppsRouter.post(
         updatedAt: now,
       })
       .run();
-    setAcl(id, { allowGroupIds: body.allowedGroupIds ?? [], allowUserIds: body.allowedUserIds ?? [] });
+    setAcl(id, { allowGroupIds, allowUserIds });
     audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'app.create', { id });
     void probeAll();
     res.json({ ok: true, id });
@@ -168,7 +179,7 @@ adminAppsRouter.get(
     const app = findApp(String(req.params.id ?? ''));
     if (!app) throw new HttpError(404, 'APP_NOT_FOUND', '应用不存在');
     if (app.kind !== 'html') throw new HttpError(400, 'NOT_HTML', '仅门户托管的 HTML 应用可读取页面内容');
-    const file = path.join(appSiteDir(app.id), 'index.html');
+    const file = path.join(appCurrentCodeDir(app.id), 'index.html');
     if (!fs.existsSync(file)) throw new HttpError(404, 'NO_CONTENT', '该应用尚无页面文件');
     res.json({ html: fs.readFileSync(file, 'utf8') });
   }),
@@ -198,7 +209,7 @@ adminAppsRouter.put(
     if (body.icon !== undefined) patch.icon = body.icon;
     if (body.category !== undefined) patch.category = body.category;
     if (body.visibility !== undefined) {
-      if (!VISIBILITIES.has(body.visibility)) throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/member');
+      if (!VISIBILITIES.has(body.visibility)) throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/restricted/private');
       patch.visibility = body.visibility;
     }
     if (body.passUser !== undefined) {
@@ -218,17 +229,27 @@ adminAppsRouter.put(
     if (body.enabled !== undefined) patch.enabled = body.enabled;
     if (body.sort !== undefined) patch.sort = body.sort;
 
+    const currentAcl = getAcl(id);
+    const hasAclPatch =
+      body.allowedGroupIds !== undefined ||
+      body.allowedUserIds !== undefined ||
+      body.allowGroupIds !== undefined ||
+      body.allowUserIds !== undefined;
+    const nextAcl = {
+      allowGroupIds: body.allowedGroupIds ?? body.allowGroupIds ?? currentAcl.allowGroupIds,
+      allowUserIds: body.allowedUserIds ?? body.allowUserIds ?? currentAcl.allowUserIds,
+    };
+    const nextVisibility = patch.visibility ?? existing.visibility;
+    if (body.visibility !== undefined || hasAclPatch) {
+      ensureRestrictedAcl(nextVisibility, nextAcl.allowGroupIds, nextAcl.allowUserIds);
+    }
+
     getDb().update(apps).set(patch).where(eq(apps.id, id)).run();
     // ACL 受众更新：任一侧提交即生效，未提交的一侧保留现有值
     //（回归：PUT 曾从不写 ACL，restricted 收窄受众「保存成功」实际无效）
-    if (body.allowedGroupIds !== undefined || body.allowedUserIds !== undefined) {
-      const current = getAcl(id);
-      const next = {
-        allowGroupIds: body.allowedGroupIds ?? current.allowGroupIds,
-        allowUserIds: body.allowedUserIds ?? current.allowUserIds,
-      };
-      setAcl(id, next);
-      audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'app.acl.update', { id, ...next });
+    if (hasAclPatch) {
+      setAcl(id, nextAcl);
+      audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'app.acl.update', { id, ...nextAcl });
     }
     audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'app.update', { id });
     void probeAll();
@@ -241,6 +262,7 @@ adminAppsRouter.delete(
   h(async (req, res) => {
     const id = String(req.params.id ?? '');
     if (!findApp(id)) throw new HttpError(404, 'APP_NOT_FOUND', '应用不存在');
+    stopPersistentFor(id);
     getDb().delete(apps).where(eq(apps.id, id)).run();
     // 网关能力闸以 apps 行为准（appLlmAllowed）：应用删除必须连带吊销全部
     // 网关凭据，否则残留凭据因「应用行已不存在」反而脱离能力闸（审计 F1 配套）
@@ -288,7 +310,17 @@ adminAppsRouter.post(
 adminAppsRouter.post(
   '/admin/apps/html',
   h(async (req, res) => {
-    const body = (req.body ?? {}) as { id?: string; name?: string; description?: string; html?: string; visibility?: string };
+    const body = (req.body ?? {}) as {
+      id?: string;
+      name?: string;
+      description?: string;
+      html?: string;
+      visibility?: string;
+      allowedGroupIds?: number[];
+      allowedUserIds?: number[];
+      allowGroupIds?: number[];
+      allowUserIds?: number[];
+    };
     const id = String(body.id ?? '').trim();
     if (!isSlug(id)) throw new HttpError(400, 'INVALID_ID', '应用 ID 需为小写字母/数字/连字符');
     if (idConflictsWithGatewayPrefix(id))
@@ -298,8 +330,11 @@ adminAppsRouter.post(
     const html = String(body.html ?? '');
     if (!html.trim()) throw new HttpError(400, 'INVALID_HTML', '页面内容不能为空');
     if (html.length > 2 * 1024 * 1024) throw new HttpError(400, 'HTML_TOO_LARGE', '页面过大（≤2MB）');
-    const visibility = body.visibility ?? 'restricted';
+    const visibility = body.visibility ?? 'login';
     if (!VISIBILITIES.has(visibility)) throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略非法');
+    const allowGroupIds = body.allowedGroupIds ?? body.allowGroupIds ?? [];
+    const allowUserIds = body.allowedUserIds ?? body.allowUserIds ?? [];
+    ensureRestrictedAcl(visibility, allowGroupIds, allowUserIds);
 
     writeHtmlApp(id, html);
     const now = Date.now();
@@ -319,7 +354,7 @@ adminAppsRouter.post(
         updatedAt: now,
       })
       .run();
-    setAcl(id, { allowGroupIds: [], allowUserIds: [] });
+    setAcl(id, { allowGroupIds, allowUserIds });
     audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'app.html.create', { id });
     res.json({ ok: true, id });
   }),
@@ -380,7 +415,17 @@ adminAppsRouter.post(
   '/admin/apps/package',
   express.json({ limit: '15mb' }),
   h(async (req: express.Request, res: express.Response) => {
-    const body = (req.body ?? {}) as { filename?: string; dataBase64?: string; visibility?: string; allowedGroupIds?: number[]; allowedUserIds?: number[]; passUser?: boolean; urlSecret?: string };
+    const body = (req.body ?? {}) as {
+      filename?: string;
+      dataBase64?: string;
+      visibility?: string;
+      allowedGroupIds?: number[];
+      allowedUserIds?: number[];
+      allowGroupIds?: number[];
+      allowUserIds?: number[];
+      passUser?: boolean;
+      urlSecret?: string;
+    };
     if (!body.dataBase64) throw new HttpError(400, 'INVALID_PACKAGE', '缺少包文件内容');
     let zipBuf: Buffer;
     try {
@@ -391,100 +436,45 @@ adminAppsRouter.post(
     if (!body.filename?.toLowerCase().endsWith('.zip') && !body.filename?.toLowerCase().endsWith('.neon-aap')) {
       throw new HttpError(400, 'INVALID_PACKAGE_EXT', '包文件必须是 .zip / .neon-aap');
     }
-
-    // 临时目录按请求唯一（并发上传互踩防御）；正式目录的覆盖必须等到
-    // 签名校验与同名查重都通过之后（否则 409 时他人/自己的站点已被换掉）
-    const tmpDir = `upload_tmp_${randomBytes(8).toString('hex')}`;
-    let manifest: ReturnType<typeof validateManifest>;
-    let signatureCheck: SignatureCheck;
-    let rawManifest: Record<string, unknown> = {};
-    try {
-      const r = storePackageFiles(tmpDir, zipBuf);
-      rawManifest = r.manifest;
-      manifest = validateManifest(r.manifest);
-      signatureCheck = checkPackageSignature(r.entries, r.signature as SignatureObj | null);
-      if (signatureCheck.status === 'invalid') {
-        throw new HttpError(400, 'PACKAGE_TAMPERED', `包签名校验失败：${signatureCheck.reason ?? '签名无效'}`);
-      }
-      if (findApp(manifest.name)) {
-        throw new HttpError(409, 'APP_EXISTS', '同名应用已存在（包版本更新请删除后重传，或直接覆盖文件目录）');
-      }
-      // 校验与查重通过：挪到正式目录
-      const from = appSiteDir(tmpDir);
-      const to = appSiteDir(manifest.name);
-      fs.rmSync(to, { recursive: true, force: true });
-      fs.renameSync(from, to);
-    } catch (err) {
-      fs.rmSync(appSiteDir(tmpDir), { recursive: true, force: true });
-      if (err instanceof HttpError) throw err;
-      throw new HttpError(400, 'PACKAGE_INVALID', err instanceof Error ? err.message : '包校验失败');
+    if (body.visibility !== undefined && !VISIBILITIES.has(body.visibility)) {
+      throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略非法');
     }
-    const visibility = body.visibility ?? 'private';
-    if (!VISIBILITIES.has(visibility)) throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略非法');
-
-    // 声明制依赖安装（skill v0.2.6）：失败 = 上传失败（清理正式目录重传），
-    // 不带病上线；安装耗时随依赖规模（超时 300s 在 pydeps 内兜底）
-    if (manifest.type === 'python') {
-      try {
-        await installPyDeps(manifest.name, manifest.requirements);
-      } catch (err) {
-        fs.rmSync(appSiteDir(manifest.name), { recursive: true, force: true });
-        throw err;
-      }
+    const allowGroupIds = body.allowedGroupIds ?? body.allowGroupIds;
+    const allowUserIds = body.allowedUserIds ?? body.allowUserIds;
+    if (body.visibility === 'restricted') {
+      ensureRestrictedAcl('restricted', allowGroupIds ?? [], allowUserIds ?? []);
     }
 
-    const now = Date.now();
-    const isHtml = manifest.type === 'html';
-    getDb()
-      .insert(apps)
-      .values({
-        id: manifest.name,
-        name: manifest.displayName,
-        description: String((manifest as { description?: string }).description ?? ''),
-        category: '用户提交',
-        visibility,
-        kind: isHtml ? 'html' : 'package',
-        ownerUserId: req.user!.id,
-        passUser: body.passUser ?? false,
-        upstream: '',
-        urlSecretEnc: body.urlSecret ? encryptSecret(body.urlSecret) : null,
-        manifestJson: JSON.stringify({ ...rawManifest, ...manifest }),
-        runtimeMode: isHtml ? null : manifest.runtime,
-        signatureStatus: signatureCheck.status,
-        // python 沙箱运行时已上线：管理员上传的包与用户提交同语义，上传即可用（默认私有）
-        enabled: true,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    setAcl(manifest.name, {
-      allowGroupIds: body.allowedGroupIds ?? [],
-      allowUserIds: body.allowedUserIds ?? [],
+    const deployed = await deployPackageRelease({
+      zipBuf,
+      actorUserId: req.user!.id,
+      actorRole: 'admin',
+      actorLabel: `${req.user!.kind}:${req.user!.id}`,
+      ip: req.clientIp ?? null,
+      channel: 'admin',
+      visibility: body.visibility,
+      allowGroupIds,
+      allowUserIds,
+      passUser: body.passUser,
+      urlSecret: body.urlSecret,
     });
-    // 运行时凭据统一自动签发（幂等）：AAP_TOKEN 同时是 egress 出站凭据，非 llm 包也需要；
-    // LLM 花费面由 appLlmAllowed 在 /v1 网关与 /api/aap/llm/chat 双侧按 manifest.capabilities 闸（审计 F1）
-    ensureAutoProvisionedToken(manifest.name);
-    const llmProvisioned = manifest.capabilities.includes('llm');
-    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'app.package.create', {
-      name: manifest.name,
-      type: manifest.type,
-      version: manifest.version,
-      capabilities: manifest.capabilities,
-      network: manifest.network,
-    });
+    const isHtml = deployed.manifest.type === 'html';
     res.json({
       ok: true,
-      llmProvisioned,
+      updated: !deployed.isNew,
+      releaseId: deployed.releaseId,
+      llmProvisioned: deployed.llmProvisioned,
       app: {
-        id: manifest.name,
-        displayName: manifest.displayName,
-        version: manifest.version,
-        type: manifest.type,
-        entry: manifest.entry,
-        runtime: manifest.runtime,
-        capabilities: manifest.capabilities,
-        network: manifest.network,
-        route: manifest.route,
+        id: deployed.manifest.name,
+        displayName: deployed.manifest.displayName,
+        version: deployed.manifest.version,
+        releaseId: deployed.releaseId,
+        type: deployed.manifest.type,
+        entry: deployed.manifest.entry,
+        runtime: deployed.manifest.runtime,
+        capabilities: deployed.manifest.capabilities,
+        network: deployed.manifest.network,
+        route: deployed.manifest.route,
         enabled: isHtml,
         pendingRuntime: !isHtml,
       },

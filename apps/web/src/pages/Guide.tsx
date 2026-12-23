@@ -3,8 +3,9 @@
  *  - 「应用开发规范」：app-develop skill.md 全文 + 一键复制（开发 Agent 的输入契约）
  *  - 「平台说明」：仅管理员可见（README + 平台实现约定）
  */
-import { Alert, Button, Card, Tabs, Typography, message } from 'antd';
-import { CopyOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Space, Tabs, Typography, message } from 'antd';
+import { CopyOutlined, RocketOutlined } from '@ant-design/icons';
+import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { useSession } from '../state/session';
@@ -12,6 +13,7 @@ import { api } from '../api/client';
 
 interface GuideResponse {
   skillMd: string;
+  file?: string;
 }
 interface DocsResponse {
   docs: Array<{ title: string; file: string; content: string }>;
@@ -85,10 +87,19 @@ export function GuidePage() {
 
   return (
     <div style={{ maxWidth: 960, margin: '0 auto' }}>
-      <Typography.Title level={4}>开发指南</Typography.Title>
+      <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }} wrap>
+        <Typography.Title level={4} style={{ margin: 0 }}>
+          开发指南
+        </Typography.Title>
+        <Link to="/agent-publish">
+          <Button type="primary" icon={<RocketOutlined />}>
+            使用 MCP 让 Agent 一键直推发布
+          </Button>
+        </Link>
+      </Space>
       <Typography.Paragraph type="secondary">
-        想给门户写一个新应用？把下面的「应用开发规范」整段复制给任何编码 Agent（ZCode / Claude 等），
-        它会按规范产出一个 <code>.neon-aap</code> 包，上传到门户即可安装使用。
+        想给门户写一个新应用？推荐前往 <Link to="/agent-publish">「Agent 一键直推发布」</Link> 获取 MCP 配置与开箱提示词，
+        让编码 Agent（Claude Code / ZCode / Cursor 等）自动读取规范与可用模型并直接发布；也可复制下方规范手动打包上传。
       </Typography.Paragraph>
 
       <Tabs
@@ -101,7 +112,7 @@ export function GuidePage() {
             ) : guide.data ? (
               <Card
                 size="small"
-                title="app-develop.skill · v0.2 · 供开发 Agent 使用"
+                title={`${guide.data.file ?? 'app-develop.skill-v0.3.md'} · 供开发 Agent 使用`}
                 extra={<CopyButton text={guide.data.skillMd} />}
               >
                 <DocViewer content={guide.data.skillMd} />

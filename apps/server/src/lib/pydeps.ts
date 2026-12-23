@@ -10,7 +10,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { appSiteDir } from '../gateway/staticApp.js';
+import { appCurrentCodeDir } from './appReleases.js';
 import { HttpError } from './httpError.js';
 import { getSetting } from './settings.js';
 
@@ -18,7 +18,7 @@ export const PY_DEPS_DIRNAME = '.deps';
 export const PIP_INSTALL_TIMEOUT_MS = 300_000;
 
 export function pyDepsDir(appId: string): string {
-  return path.join(appSiteDir(appId), PY_DEPS_DIRNAME);
+  return path.join(appCurrentCodeDir(appId), PY_DEPS_DIRNAME);
 }
 
 function pipEnv(): NodeJS.ProcessEnv {
@@ -42,13 +42,13 @@ function pipEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-/** 安装/刷新应用依赖。requirements 为空时清空 .deps：新版本不再声明的旧依赖不残留。 */
-export async function installPyDeps(appId: string, requirements: string[]): Promise<void> {
-  const dir = pyDepsDir(appId);
+/** 安装依赖到指定版本目录（releases/<relId>/.deps）。requirements 为空时清空 .deps。 */
+export async function installPyDepsAtDir(targetRootDir: string, requirements: string[]): Promise<void> {
+  const dir = path.join(targetRootDir, PY_DEPS_DIRNAME);
   fs.rmSync(dir, { recursive: true, force: true });
   if (!requirements.length) return;
-  const reqFile = path.join(appSiteDir(appId), '.deps-requirements.txt');
-  fs.mkdirSync(appSiteDir(appId), { recursive: true });
+  const reqFile = path.join(targetRootDir, '.deps-requirements.txt');
+  fs.mkdirSync(targetRootDir, { recursive: true });
   fs.writeFileSync(reqFile, `${requirements.join('\n')}\n`);
   await runPip([
     '-m', 'pip', 'install',
@@ -58,6 +58,11 @@ export async function installPyDeps(appId: string, requirements: string[]): Prom
     '--target', dir,
     '-r', reqFile,
   ]);
+}
+
+/** 安装/刷新应用当前生效版本的依赖（兼容旧调用点） */
+export async function installPyDeps(appId: string, requirements: string[]): Promise<void> {
+  await installPyDepsAtDir(appCurrentCodeDir(appId), requirements);
 }
 
 function runPip(args: string[]): Promise<void> {

@@ -11,6 +11,7 @@ import { AccountPage } from './pages/Account';
 import { AdminPage } from './pages/Admin';
 import { RunToolPage } from './pages/RunTool';
 import { GuidePage } from './pages/Guide';
+import { AgentPublishPage } from './pages/AgentPublish';
 
 export default function App() {
   return (
@@ -27,6 +28,7 @@ export default function App() {
         <Route path="/account" element={<AccountPage />} />
         <Route path="/admin" element={<AdminPage />} />
         <Route path="/guide" element={<GuidePage />} />
+        <Route path="/agent-publish" element={<AgentPublishPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

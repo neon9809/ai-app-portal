@@ -92,6 +92,9 @@ userRouter.post(
   }),
 );
 
+import { parseUserAgent } from '@aap/shared';
+import { revokeAllUserSessionsAndTrust, revokeSessionByHash } from '../lib/session.js';
+
 // ---------- 登录会话列表 / 踢下线 ----------
 
 userRouter.get(
@@ -110,11 +113,23 @@ userRouter.get(
         current: s.tokenHash === req.user!.sessionId,
         ip: s.ip,
         userAgent: s.userAgent,
+        deviceName: parseUserAgent(s.userAgent),
+        trusted: s.trustId != null,
         createdAt: s.createdAt,
         lastSeenAt: s.lastSeenAt,
         expiresAt: s.expiresAt,
       })),
     });
+  }),
+);
+
+userRouter.post(
+  '/user/sessions/revoke-others',
+  h(async (req, res) => {
+    const uid = req.user!.id;
+    revokeAllUserSessionsAndTrust(uid, req.user!.sessionId);
+    audit(`user:${uid}`, req.clientIp ?? null, 'user.sessions.revoked_others', {});
+    res.json({ ok: true });
   }),
 );
 
@@ -133,7 +148,7 @@ userRouter.delete(
     if (target.tokenHash === req.user!.sessionId) {
       throw new HttpError(400, 'CURRENT_SESSION', '不能踢除当前会话（请用退出登录）');
     }
-    getDb().delete(sessions).where(eq(sessions.id, target.id)).run();
+    revokeSessionByHash(target.tokenHash);
     audit(`user:${uid}`, req.clientIp ?? null, 'user.session.revoked', { sessionId: prefix });
     res.json({ ok: true });
   }),
@@ -155,10 +170,15 @@ userRouter.get(
       .orderBy(sql`id DESC`)
       .limit(10)
       .all();
+    const tokensPerFen = getSettingInt('TOPUP_TOKENS_PER_FEN', 1000);
     res.json({
       plan: row?.plan ?? 'free',
       tokenBalance: balance,
       showTopupPanel: getSettingBool('SHOW_TOPUP_PANEL', true),
+      topupQuote: {
+        tokensPerFen,
+        minFen: 100,
+      },
       recentUsage: usage.map((u) => ({
         ts: u.ts,
         model: u.model,
@@ -207,17 +227,22 @@ userRouter.post(
   }),
 );
 
-/** 额度充值：建订单，tokens 按单价折算 */
+/** 额度充值：建订单，tokens 按单价折算并锁单；支持 expectedTokensPerFen 报价一致性校验 */
 userRouter.post(
   '/user/topup',
   h(async (req, res) => {
     const { createOrder } = await import('../lib/billing.js');
-    const body = (req.body ?? {}) as { priceFen?: number };
+    const body = (req.body ?? {}) as { priceFen?: number; expectedTokensPerFen?: number };
     const priceFen = Math.round(Number(body.priceFen ?? 0));
     const perFen = getSettingInt('TOPUP_TOKENS_PER_FEN', 1000);
     if (priceFen < 100) throw new HttpError(400, 'INVALID_AMOUNT', '最低充值 1.00 元');
+    if (body.expectedTokensPerFen !== undefined && Number(body.expectedTokensPerFen) !== perFen) {
+      throw new HttpError(409, 'QUOTE_CHANGED', '充值单价已更新，请核对最新报价后再确认下单', {
+        details: { tokensPerFen: perFen, minFen: 100 },
+      });
+    }
     const order = createOrder(req.user!.id, 'tokens', { priceFen, tokens: priceFen * perFen });
-    res.json({ ok: true, orderId: order.id, tokens: order.tokens, priceFen: order.priceFen });
+    res.json({ ok: true, orderId: order.id, tokens: order.tokens, priceFen: order.priceFen, tokensPerFen: perFen });
   }),
 );
 
@@ -263,11 +288,8 @@ userRouter.post(
       .set({ status: 'deletion_pending', deletionRequestedAt: now })
       .where(eq(users.id, uid))
       .run();
-    // 踢除其他会话，保留当前（供撤回）
-    getDb()
-      .delete(sessions)
-      .where(and(eq(sessions.userId, uid), ne(sessions.tokenHash, req.user!.sessionId)))
-      .run();
+    // 踢除其他会话及全部浏览器自动信任并断 WS，保留当前会话（供撤回）
+    revokeAllUserSessionsAndTrust(uid, req.user!.sessionId);
     audit(`user:${uid}`, req.clientIp ?? null, 'user.delete.requested', {
       cooldownDays: getSettingInt('DELETION_COOLDOWN_DAYS', 7),
     });
@@ -284,6 +306,47 @@ userRouter.post(
       getDb().update(users).set({ status: 'active', deletionRequestedAt: null }).where(eq(users.id, uid)).run();
       audit(`user:${uid}`, req.clientIp ?? null, 'user.delete.cancelled', {});
     }
+    res.json({ ok: true });
+  }),
+);
+
+// ---------- Agent 一键直推个人访问令牌（PAT，Batch 4，#35） ----------
+
+userRouter.get(
+  '/user/pats',
+  h(async (req, res) => {
+    const { listUserPats } = await import('../lib/pat.js');
+    res.json({ pats: listUserPats(req.user!.id) });
+  }),
+);
+
+userRouter.post(
+  '/user/pats',
+  requireStepUp,
+  h(async (req, res) => {
+    const { createUserPat } = await import('../lib/pat.js');
+    const body = (req.body ?? {}) as { name?: string; ttlDays?: number };
+    const created = createUserPat(req.user!.id, String(body.name ?? ''), body.ttlDays ?? 30);
+    audit(`user:${req.user!.id}`, req.clientIp ?? null, 'user.pat.created', {
+      patId: created.id,
+      name: created.name,
+      tokenPrefix: created.tokenPrefix,
+      expiresAt: created.expiresAt,
+    });
+    res.json({ ok: true, pat: created });
+  }),
+);
+
+userRouter.delete(
+  '/user/pats/:id',
+  h(async (req, res) => {
+    const { revokeUserPat } = await import('../lib/pat.js');
+    const patId = Number(req.params.id);
+    if (!Number.isFinite(patId) || patId <= 0) {
+      throw new HttpError(400, 'INVALID_PAT_ID', '无效的令牌 ID');
+    }
+    revokeUserPat(req.user!.id, patId);
+    audit(`user:${req.user!.id}`, req.clientIp ?? null, 'user.pat.revoked', { patId });
     res.json({ ok: true });
   }),
 );

@@ -17,6 +17,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   ColorPicker,
   Descriptions,
   Form,
@@ -40,6 +41,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import { useSession } from '../state/session';
 import { AppEnvModal } from '../components/AppEnvModal';
+import { AppReleasesDrawer } from '../components/AppReleasesDrawer';
 import type { PublicUser } from '@aap/shared';
 
 // ---------- 类型 ----------
@@ -402,6 +404,7 @@ export function AdminPage() {
               { key: 'tls', label: '证书', children: <TlsTab /> },
               { key: 'llm', label: 'LLM 网关', children: <LlmTab /> },
               { key: 'ops', label: '运营', children: <OpsTab /> },
+              { key: 'backups', label: '数据备份', children: <BackupsTab /> },
             ]}
           />
         </div>
@@ -517,6 +520,7 @@ function AppsTab(): ReactNode {
   const [pkgPreview, setPkgPreview] = useState<PkgPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [envApp, setEnvApp] = useState<AdminApp | null>(null);
+  const [relApp, setRelApp] = useState<AdminApp | null>(null);
 
   const groupsQ = useQuery({ queryKey: ['admin-groups'], queryFn: () => api<{ groups: GroupRow[] }>('/api/admin/groups') });
   const usersQ = useQuery({ queryKey: ['admin-users'], queryFn: () => api<{ users: PublicUser[] }>('/api/admin/users') });
@@ -683,6 +687,11 @@ function AppsTab(): ReactNode {
               render: (_, r) => (
                 <Space size="small" wrap>
                   {r.kind === 'upstream' ? <Button size="small" onClick={() => void testApp(r)}>测试</Button> : null}
+                  {r.kind !== 'upstream' ? (
+                    <Button size="small" onClick={() => setRelApp(r)}>
+                      版本/回滚
+                    </Button>
+                  ) : null}
                   {r.kind === 'package' ? (
                     <Button size="small" onClick={() => setEnvApp(r)}>
                       环境变量
@@ -891,11 +900,118 @@ function AppsTab(): ReactNode {
           )}
         </Form>
       </Modal>
+      <AppReleasesDrawer
+        appId={relApp?.id ?? ''}
+        appName={relApp?.name ?? relApp?.id ?? ''}
+        open={relApp != null}
+        onClose={() => setRelApp(null)}
+        onRolledBack={() => {
+          void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+          void qc.invalidateQueries({ queryKey: ['apps'] });
+        }}
+      />
     </Space>
   );
 }
 
-// ---------- 用户与注册（用户列表 + 注册策略 + 邀请码） ----------
+interface AdminUserSessionRow {
+  id: string;
+  ip: string | null;
+  userAgent: string | null;
+  deviceName?: string;
+  authState: string;
+  trusted?: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+}
+
+function AdminUserSessionsModal({ user, onClose }: { user: PublicUser | null; onClose: () => void }): ReactNode {
+  const [loading, setLoading] = useState(false);
+  const [kicking, setKicking] = useState(false);
+  const [rows, setRows] = useState<AdminUserSessionRow[]>([]);
+  const [trustCount, setTrustCount] = useState(0);
+
+  async function load(uid: number): Promise<void> {
+    setLoading(true);
+    try {
+      const r = await api<{ sessions: AdminUserSessionRow[]; trustCount: number }>(`/api/admin/users/${uid}/sessions`);
+      setRows(r.sessions);
+      setTrustCount(r.trustCount);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '加载会话失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (user) void load(user.id);
+    else {
+      setRows([]);
+      setTrustCount(0);
+    }
+  }, [user]);
+
+  return (
+    <Modal
+      open={Boolean(user)}
+      title={user ? `会话管理：${user.name || user.username} (#${user.id})` : '会话管理'}
+      onCancel={onClose}
+      width={680}
+      footer={
+        <Space>
+          <Button onClick={onClose}>关闭</Button>
+          {user ? (
+            <Popconfirm
+              title="强制下线该用户全部会话与浏览器信任？"
+              onConfirm={async () => {
+                setKicking(true);
+                try {
+                  await api(`/api/admin/users/${user.id}/sessions`, { method: 'DELETE' });
+                  message.success('已强制下线该用户全部会话与浏览器信任');
+                  await load(user.id);
+                } catch (err) {
+                  message.error(err instanceof Error ? err.message : '操作失败');
+                } finally {
+                  setKicking(false);
+                }
+              }}
+            >
+              <Button danger loading={kicking}>
+                强制下线全部会话
+              </Button>
+            </Popconfirm>
+          ) : null}
+        </Space>
+      }
+    >
+      <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+        当前活跃会话：{rows.length} 条；关联浏览器自动信任：{trustCount} 条。
+      </Typography.Paragraph>
+      <Table<AdminUserSessionRow>
+        rowKey="id"
+        size="small"
+        loading={loading}
+        pagination={false}
+        dataSource={rows}
+        columns={[
+          {
+            title: '设备 / IP',
+            render: (_, r) => (
+              <div>
+                <div style={{ fontWeight: 500, fontSize: 13 }}>{r.deviceName || r.userAgent || '未知设备'}</div>
+                <div style={{ fontSize: 12, color: 'var(--aap-text-secondary)' }}>{r.ip ?? '—'}</div>
+              </div>
+            ),
+          },
+          { title: '最近活跃', width: 155, render: (_, r) => new Date(r.lastSeenAt).toLocaleString() },
+          { title: '到期时间', width: 155, render: (_, r) => new Date(r.expiresAt).toLocaleString() },
+        ]}
+      />
+    </Modal>
+  );
+}
 
 function UsersRegTab(): ReactNode {
   const qc = useQueryClient();
@@ -905,6 +1021,7 @@ function UsersRegTab(): ReactNode {
   const [creating, setCreating] = useState(false);
   const [form] = Form.useForm();
   const [created, setCreated] = useState<{ username: string; password: string } | null>(null);
+  const [sessionUser, setSessionUser] = useState<PublicUser | null>(null);
 
   async function reload(): Promise<void> {
     void qc.invalidateQueries({ queryKey: ['admin-users'] });
@@ -1022,6 +1139,14 @@ function UsersRegTab(): ReactNode {
                   ) : null}
                   <Button
                     size="small"
+                    onClick={() => {
+                      setSessionUser(r);
+                    }}
+                  >
+                    会话
+                  </Button>
+                  <Button
+                    size="small"
                     onClick={async () => {
                       const r2 = await api<{ password: string | null }>(`/api/admin/users/${r.id}/reset-password`, { method: 'POST', json: {} });
                       setCreated({ username: r.username ?? r.name, password: r2.password ?? '' });
@@ -1046,6 +1171,7 @@ function UsersRegTab(): ReactNode {
           ]}
         />
       </Card>
+      <AdminUserSessionsModal user={sessionUser} onClose={() => setSessionUser(null)} />
 
       <Card size="small" title="注册策略">
         <SettingsForm groups={['注册与账号']} />
@@ -2239,20 +2365,55 @@ interface PendingApp {
   description: string;
   ownerUserId: number | null;
   visibility: string;
+  allowGroupIds?: number[];
+  allowUserIds?: number[];
   manifest: Record<string, unknown> | null;
   submittedAt: number;
 }
 
+interface ReviewDecision {
+  visibility: string;
+  allowGroupIds: number[];
+  allowUserIds: number[];
+}
+
+const VIS_LABEL: Record<string, string> = {
+  private: '仅归属者（私有）',
+  login: '全部登录同事',
+  restricted: '指定分组或账号',
+  public: '完全公开',
+};
+
 function ReviewCard(): ReactNode {
   const qc = useQueryClient();
   const pendingQ = useQuery({ queryKey: ['review-pending'], queryFn: () => api<{ pending: PendingApp[] }>('/api/admin/review/pending') });
+  const groupsQ = useQuery({ queryKey: ['admin-groups'], queryFn: () => api<{ groups: GroupRow[] }>('/api/admin/groups') });
+  const usersQ = useQuery({ queryKey: ['admin-users'], queryFn: () => api<{ users: PublicUser[] }>('/api/admin/users') });
   const [rejectId, setRejectId] = useState<string | null>(null);
   const [note, setNote] = useState('');
+  const [decisions, setDecisions] = useState<Record<string, ReviewDecision>>({});
 
   function invalidate(): void {
     void qc.invalidateQueries({ queryKey: ['review-pending'] });
     void qc.invalidateQueries({ queryKey: ['admin-apps'] });
     void qc.invalidateQueries({ queryKey: ['apps'] });
+  }
+
+  function getDecision(p: PendingApp): ReviewDecision {
+    return (
+      decisions[p.id] ?? {
+        visibility: p.visibility === 'private' ? 'login' : p.visibility,
+        allowGroupIds: p.allowGroupIds ?? [],
+        allowUserIds: p.allowUserIds ?? [],
+      }
+    );
+  }
+
+  function patchDecision(p: PendingApp, patch: Partial<ReviewDecision>): void {
+    setDecisions((prev) => ({
+      ...prev,
+      [p.id]: { ...getDecision(p), ...patch },
+    }));
   }
 
   const list = pendingQ.data?.pending ?? [];
@@ -2262,50 +2423,97 @@ function ReviewCard(): ReactNode {
       {list.length === 0 ? (
         <Typography.Text type="secondary">暂无待审核应用</Typography.Text>
       ) : (
-        list.map((p) => (
-          <Card key={p.id} size="small" style={{ marginBottom: 10 }} title={`${p.name}（${p.id}）`}>
-            <Descriptions column={1} size="small">
-              <Descriptions.Item label="归属者">用户 {p.ownerUserId}</Descriptions.Item>
-              <Descriptions.Item label="提交时间">{new Date(p.submittedAt).toLocaleString()}</Descriptions.Item>
-              <Descriptions.Item label="类型">{String(p.manifest?.type ?? '—')} / {String(p.manifest?.runtime ?? '—')}</Descriptions.Item>
-              <Descriptions.Item label="能力声明">
-                {(Array.isArray(p.manifest?.capabilities) ? (p.manifest!.capabilities as string[]) : []).map((c) => (
-                  <Tag key={c} color="blue" style={{ fontSize: 11 }}>{c}</Tag>
-                ))}
-              </Descriptions.Item>
-              <Descriptions.Item label="出站白名单">
-                {(Array.isArray(p.manifest?.network) ? (p.manifest!.network as string[]) : []).join('、') || '（无出站）'}
-              </Descriptions.Item>
-            </Descriptions>
-            <Space wrap style={{ marginTop: 8 }}>
-              <Select
-                style={{ width: 170 }}
-                value="public"
-                onChange={() => void 0}
-                id={`vis-${p.id}`}
-                options={[
-                  { value: 'public', label: '公开' },
-                  { value: 'restricted', label: '指定可见（需再配 ACL）' },
-                ]}
-              />
-              <Button
-                type="primary"
-                onClick={async () => {
-                  const el = document.getElementById(`vis-${p.id}`) as HTMLInputElement | null;
-                  void el;
-                  await api(`/api/admin/review/${p.id}/approve`, { method: 'POST', json: { visibility: 'public' } });
-                  message.success('已通过并公开');
-                  invalidate();
-                }}
-              >
-                通过
-              </Button>
-              <Button danger onClick={() => setRejectId(p.id)}>
-                驳回
-              </Button>
-            </Space>
-          </Card>
-        ))
+        list.map((p) => {
+          const dec = getDecision(p);
+          return (
+            <Card key={p.id} size="small" style={{ marginBottom: 10 }} title={`${p.name}（${p.id}）`}>
+              <Descriptions column={1} size="small">
+                <Descriptions.Item label="归属者">用户 {p.ownerUserId}</Descriptions.Item>
+                <Descriptions.Item label="当前可见性">{VIS_LABEL[p.visibility] ?? p.visibility}</Descriptions.Item>
+                <Descriptions.Item label="提交时间">{new Date(p.submittedAt).toLocaleString()}</Descriptions.Item>
+                <Descriptions.Item label="类型">{String(p.manifest?.type ?? '—')} / {String(p.manifest?.runtime ?? '—')}</Descriptions.Item>
+                <Descriptions.Item label="能力声明">
+                  {(Array.isArray(p.manifest?.capabilities) ? (p.manifest!.capabilities as string[]) : []).map((c) => (
+                    <Tag key={c} color="blue" style={{ fontSize: 11 }}>{c}</Tag>
+                  ))}
+                </Descriptions.Item>
+                <Descriptions.Item label="出站白名单">
+                  {(Array.isArray(p.manifest?.network) ? (p.manifest!.network as string[]) : []).join('、') || '（无出站）'}
+                </Descriptions.Item>
+              </Descriptions>
+              <Space direction="vertical" size="small" style={{ width: '100%', marginTop: 8 }}>
+                <Space wrap>
+                  <Select
+                    style={{ width: 200 }}
+                    value={dec.visibility}
+                    onChange={(v) => patchDecision(p, { visibility: v })}
+                    options={[
+                      { value: 'private', label: '仅归属者（私有）' },
+                      { value: 'login', label: '全部登录同事' },
+                      { value: 'restricted', label: '指定分组或账号' },
+                      { value: 'public', label: '完全公开' },
+                    ]}
+                  />
+                  <Button
+                    type="primary"
+                    onClick={async () => {
+                      if (
+                        dec.visibility === 'restricted' &&
+                        dec.allowGroupIds.length === 0 &&
+                        dec.allowUserIds.length === 0
+                      ) {
+                        message.warning('指定分组或账号模式下，请至少选择一个授权分组或账号');
+                        return;
+                      }
+                      try {
+                        await api(`/api/admin/review/${p.id}/approve`, {
+                          method: 'POST',
+                          json: {
+                            visibility: dec.visibility,
+                            allowGroupIds: dec.allowGroupIds,
+                            allowUserIds: dec.allowUserIds,
+                          },
+                        });
+                        message.success(`已通过（可见性：${VIS_LABEL[dec.visibility] ?? dec.visibility}）`);
+                        invalidate();
+                      } catch (err) {
+                        message.error(err instanceof Error ? err.message : '审核通过失败');
+                      }
+                    }}
+                  >
+                    通过
+                  </Button>
+                  <Button danger onClick={() => setRejectId(p.id)}>
+                    驳回
+                  </Button>
+                </Space>
+                {dec.visibility === 'restricted' ? (
+                  <Space wrap style={{ width: '100%' }}>
+                    <Select
+                      mode="multiple"
+                      style={{ minWidth: 220 }}
+                      placeholder="选择授权分组"
+                      value={dec.allowGroupIds}
+                      onChange={(v) => patchDecision(p, { allowGroupIds: v })}
+                      options={(groupsQ.data?.groups ?? []).map((g) => ({ value: g.id, label: g.name }))}
+                    />
+                    <Select
+                      mode="multiple"
+                      style={{ minWidth: 240 }}
+                      placeholder="选择授权账号"
+                      value={dec.allowUserIds}
+                      onChange={(v) => patchDecision(p, { allowUserIds: v })}
+                      options={(usersQ.data?.users ?? []).map((u) => ({
+                        value: u.id,
+                        label: `${u.name || u.username || u.email || u.id} (#${u.id})`,
+                      }))}
+                    />
+                  </Space>
+                ) : null}
+              </Space>
+            </Card>
+          );
+        })
       )}
       <Modal
         title="驳回（附理由）"
@@ -2325,3 +2533,109 @@ function ReviewCard(): ReactNode {
     </Card>
   );
 }
+
+// ---------- 数据备份（Batch 3：SQLite VACUUM INTO 在线一致性热备） ----------
+
+interface BackupRow {
+  filename: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function BackupsTab(): ReactNode {
+  const qc = useQueryClient();
+  const backupsQ = useQuery({
+    queryKey: ['admin-backups'],
+    queryFn: () => api<{ backups: BackupRow[] }>('/api/admin/backups'),
+  });
+  const [creating, setCreating] = useState(false);
+  const [includeMasterKey, setIncludeMasterKey] = useState(false);
+
+  async function createNow(): Promise<void> {
+    setCreating(true);
+    try {
+      const r = await api<{ backup: { filename: string; appsBackedUp: string[] } }>('/api/admin/backups', {
+        method: 'POST',
+        json: { includeMasterKey },
+      });
+      message.success(`热备快照已创建：${r.backup.filename}（含 ${r.backup.appsBackedUp.length} 个应用数据区）`);
+      void qc.invalidateQueries({ queryKey: ['admin-backups'] });
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '创建热备失败');
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <Alert
+        type="warning"
+        showIcon
+        message="请独立离线保管加密主密钥（data/master.key）"
+        description="默认热备包采用 SQLite VACUUM INTO 在线一致性快照，包含主库 app.db、全部子应用 app.sqlite 与 storage/ 目录，但不包含 data/master.key。请将 master.key 独立离线备份，否则整机迁移恢复后无法解密 TOTP、上游 API Key 与应用机密变量。"
+      />
+
+      <Card
+        size="small"
+        title="SQLite 在线一致性热备（VACUUM INTO）"
+        extra={
+          <Space wrap>
+            <Checkbox checked={includeMasterKey} onChange={(e) => setIncludeMasterKey(e.target.checked)}>
+              包含加密主密钥（整机灾难恢复）
+            </Checkbox>
+            <Button type="primary" loading={creating} onClick={() => void createNow()}>
+              立即创建热备快照
+            </Button>
+          </Space>
+        }
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
+          定时热备可配合宿主机 cron 执行 <Typography.Text code>pnpm --filter @aap/server backup --out /path/to/nas</Typography.Text>；自动保留份数可在「应用管理 → 应用网关设置 → 热备保留份数」调整。
+        </Typography.Paragraph>
+        <Table<BackupRow>
+          rowKey="filename"
+          size="small"
+          pagination={false}
+          loading={backupsQ.isLoading}
+          dataSource={backupsQ.data?.backups ?? []}
+          columns={[
+            { title: '备份文件名', dataIndex: 'filename', render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+            { title: '大小', width: 110, render: (_, r) => formatBytes(r.sizeBytes) },
+            { title: '创建时间', width: 170, render: (_, r) => new Date(r.createdAt).toLocaleString() },
+            {
+              title: '操作',
+              width: 150,
+              render: (_, r) => (
+                <Space size="small">
+                  <Button size="small" href={withBase(`/api/admin/backups/${encodeURIComponent(r.filename)}`)}>
+                    下载
+                  </Button>
+                  <Popconfirm
+                    title={`删除备份「${r.filename}」？`}
+                    onConfirm={async () => {
+                      await api(`/api/admin/backups/${encodeURIComponent(r.filename)}`, { method: 'DELETE' });
+                      message.success('已删除');
+                      void qc.invalidateQueries({ queryKey: ['admin-backups'] });
+                    }}
+                  >
+                    <Button size="small" danger>
+                      删除
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </Card>
+    </Space>
+  );
+}
+

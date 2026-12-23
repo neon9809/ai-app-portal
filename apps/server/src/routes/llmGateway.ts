@@ -87,11 +87,19 @@ llmGatewayRouter.use('/v1', (req: Request, res: Response, next: NextFunction): v
 });
 
 const llmRateHits = new Map<string, { start: number; count: number }>();
+const tokenTouchAt = new Map<number, number>();
 import { getSqlite } from '../db/index.js';
 function getDbTouch(token: AppTokenRow): void {
+  const now = Date.now();
+  const prev = tokenTouchAt.get(token.id) ?? 0;
+  if (now - prev < 60_000) return;
+  tokenTouchAt.set(token.id, now);
+  if (tokenTouchAt.size > 5000) {
+    for (const [k, ts] of tokenTouchAt) if (now - ts >= 60_000) tokenTouchAt.delete(k);
+  }
   getSqlite()
     .prepare('UPDATE llm_app_tokens SET last_used_at = ? WHERE id = ?')
-    .run(Date.now(), token.id);
+    .run(now, token.id);
 }
 
 // ---------- 用户归因（passUser 身份链转发） ----------

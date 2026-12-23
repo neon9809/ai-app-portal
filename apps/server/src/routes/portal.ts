@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { sql } from 'drizzle-orm';
 import type { PortalBootstrap, RegistrationMode } from '@aap/shared';
+import { config } from '../config/index.js';
 import { getDb } from '../db/index.js';
 import { users } from '../db/schema.js';
-import { getSetting } from '../lib/settings.js';
+import { getSetting, getSettingBool } from '../lib/settings.js';
 import { oidcEnabled } from '../lib/oidc.js';
+import { recomputeBalance } from '../lib/llm.js';
+import { canAccess, isVisibleInPortal, listApps } from '../gateway/registry.js';
 
 /**
  * 门户公共引导信息（未登录可读）：品牌数据（A1）+ 注册开关状态 + 初始化标记。
@@ -33,6 +36,38 @@ portalRouter.get('/portal/bootstrap', (_req, res) => {
     },
     needsInit: (getDb().select({ n: sql<number>`count(*)` }).from(users).get()?.n ?? 0) === 0,
     oidc: { enabled: oidcEnabled() },
+    auth: {
+      passkeyLoginEnabled: getSettingBool('PASSKEY_LOGIN_ENABLED', false),
+    },
   };
   res.json(bootstrap);
+});
+
+/** 悬浮条轻量聚合上下文（#33）：一次拉取登录态、剩余额度与可快速切换的应用列表 */
+portalRouter.get('/portal/chrome-context', (req, res) => {
+  const u = req.user;
+  if (!u || u.authState !== 'full') {
+    res.json({ user: null });
+    return;
+  }
+  const base = config.gatewayPrefix ?? '';
+  const tokenBalance = recomputeBalance(u.id);
+  const recentApps = listApps()
+    .filter((a) => a.enabled && isVisibleInPortal(a, u) && canAccess(a, u))
+    .slice(0, 12)
+    .map((a) => ({
+      id: a.id,
+      name: a.name,
+      icon: a.icon,
+      targetUrl:
+        a.kind === 'package' && a.runtimeMode === 'invoked'
+          ? `${base}/run/${encodeURIComponent(a.id)}`
+          : `${base}/app/${encodeURIComponent(a.id)}/`,
+    }));
+  res.json({
+    user: { name: u.name, role: u.role },
+    tokenBalance,
+    lowBalance: tokenBalance < 5000,
+    recentApps,
+  });
 });

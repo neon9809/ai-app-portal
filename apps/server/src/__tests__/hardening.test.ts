@@ -291,7 +291,7 @@ describe('审核门禁（P1-6）', () => {
     expect((await fetch(`${base}/app/rev-app/`, { headers: { cookie: otherCookie } })).status).toBe(200);
   });
 
-  it('已公开应用推未审新版：先下线（enabled=false）待审，approve 后恢复', async () => {
+  it('已公开应用推未审新版：新版本入待审快照不替换线上旧版，approve 后正式切换新版', async () => {
     const res = await fetch(`${base}/api/apps/submit`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: base, cookie: ownerCookie },
@@ -303,11 +303,13 @@ describe('审核门禁（P1-6）', () => {
     expect(res.status).toBe(200);
     const row = getDb().select().from(apps).where(eq(apps.id, 'rev-app')).get();
     expect(row?.reviewStatus).toBe('pending');
-    expect(row?.enabled).toBe(false);
-    // 匿名不可达（enabled=false → 网关 404；即便 enabled 也会被审核门禁 403）
-    expect((await fetch(`${base}/app/rev-app/`)).status).toBe(404);
+    expect(row?.enabled).toBe(true);
+    // 线上仍安全服务已审旧版（绝不提前暴露未审 v2！）
+    const rawPending = await fetch(`${base}/app/rev-app/raw/index.html`);
+    expect(rawPending.status).toBe(200);
+    expect(await rawPending.text()).toContain('<h1>REV</h1>');
 
-    // 管理员批准 → enabled 恢复
+    // 管理员批准 → 正式切换至 v2
     const ok = await fetch(`${base}/api/admin/review/rev-app/approve`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: base, cookie: adminCookie },
@@ -317,6 +319,9 @@ describe('审核门禁（P1-6）', () => {
     const after = getDb().select().from(apps).where(eq(apps.id, 'rev-app')).get();
     expect(after?.enabled).toBe(true);
     expect(after?.reviewStatus).toBe('approved');
+    const rawApproved = await fetch(`${base}/app/rev-app/raw/index.html`);
+    expect(rawApproved.status).toBe(200);
+    expect(await rawApproved.text()).toContain('<h1>v2</h1>');
   });
 });
 
@@ -460,15 +465,16 @@ describe('python 包声明制依赖（skill v0.2.6）', () => {
       }),
     });
     expect(res.status).toBe(200);
+    const body = (await res.json()) as { releaseId: string };
     const args = fs.readFileSync(stubOut, 'utf8');
-    expect(args).toContain(path.join(appSiteDir('deps-app-up'), '.deps'));
+    expect(args).toContain(path.join(appSiteDir('deps-app-up'), 'releases', body.releaseId, '.deps'));
     getDb().delete(apps).where(eq(apps.id, 'deps-app-up')).run();
     fs.rmSync(appSiteDir('deps-app-up'), { recursive: true, force: true });
   });
 });
 
-describe('admin 包上传顺序（P3-14）', () => {
-  it('同名 409：既有站点目录不被触碰，临时目录清理', async () => {
+describe('admin 包上传顺序（P3-14 + v0.3 多版本快照）', () => {
+  it('管理通道同名更新：平滑保留原版快照（可回滚），切换新版，临时目录清理', async () => {
     writeHtmlApp('exist-up', '<h1>ORIGINAL-MARKER</h1>');
     getDb().insert(apps).values({
       id: 'exist-up', name: 'ExistUp', visibility: 'private', kind: 'html', upstream: '',
@@ -482,12 +488,13 @@ describe('admin 包上传顺序（P3-14）', () => {
         dataBase64: zipPkg({ 'manifest.json': JSON.stringify({ name: 'exist-up', display_name: 'Dup', type: 'html' }), 'index.html': '<h1>NEW</h1>' }).toString('base64'),
       }),
     });
-    expect(res.status).toBe(409);
-    const marker = fs.readFileSync(path.join(appSiteDir('exist-up'), 'index.html'), 'utf8');
-    expect(marker).toContain('ORIGINAL-MARKER');
-    // 临时目录已被清理（唯一命名前缀）
+    expect(res.status).toBe(200);
+    // 旧版内容在 legacy-initial 快照中完好保留，可供一键回滚
+    const legacy = fs.readFileSync(path.join(appSiteDir('exist-up'), 'releases', 'legacy-initial', 'index.html'), 'utf8');
+    expect(legacy).toContain('ORIGINAL-MARKER');
+    // 临时目录已被清理
     const dataRoot = path.dirname(appSiteDir('x'));
-    const leftovers = fs.readdirSync(dataRoot).filter((n) => n.startsWith('upload_tmp_'));
+    const leftovers = fs.readdirSync(dataRoot).filter((n) => n.startsWith('upload_tmp_') || n.startsWith('_stage_tmp_'));
     expect(leftovers).toHaveLength(0);
   });
 });

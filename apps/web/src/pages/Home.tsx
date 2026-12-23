@@ -1,5 +1,5 @@
 /** 门户首页（A1）：应用卡片墙——分类分组、搜索、锁定态、健康状态点。 */
-import { Card, Empty, Input, Spin, Tag, Tooltip } from 'antd';
+import { Card, Empty, Input, Modal, Spin, Tag, Tooltip } from 'antd';
 import { LockOutlined, SearchOutlined } from '@ant-design/icons';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -26,7 +26,7 @@ function StatusDot({ status }: { status: AppCard['status'] }) {
   );
 }
 
-function AppTile({ app }: { app: AppCard }) {
+function AppTile({ app, loggedIn }: { app: AppCard; loggedIn: boolean }) {
   const inner = (
     <Card
       size="small"
@@ -84,7 +84,7 @@ function AppTile({ app }: { app: AppCard }) {
           <span style={{ color: 'var(--aap-primary)', fontSize: 12 }}>打开 →</span>
         ) : (
           <span style={{ color: 'var(--aap-text-secondary)', fontSize: 12 }}>
-            {app.visibility === 'login' || app.visibility === 'restricted' ? '登录后可用' : '暂不可用'}
+            {loggedIn ? '暂无访问权限' : app.visibility === 'login' || app.visibility === 'restricted' ? '登录后可用' : '暂不可用'}
           </span>
         )}
       </div>
@@ -92,15 +92,46 @@ function AppTile({ app }: { app: AppCard }) {
   );
 
   const isTool = app.kind === 'package' && app.runtimeMode === 'invoked';
-  // 直接跳应用本体：门户导航由注入的 chrome 悬浮条承载（W0），无需 /open 包装页。
-  // /app/* 是服务端网关路由，必须整页跳转而非 SPA Link
-  const target = withBase(isTool ? `/run/${app.id}` : `/app/${encodeURIComponent(app.id)}/`);
-  return app.accessible ? (
-    <a href={target} style={{ textDecoration: 'none', color: 'inherit' }}>
+  const rawPath = isTool ? `/run/${app.id}` : `/app/${encodeURIComponent(app.id)}/`;
+  const target = withBase(rawPath);
+  if (app.accessible) {
+    return (
+      <a href={target} style={{ textDecoration: 'none', color: 'inherit' }}>
+        {inner}
+      </a>
+    );
+  }
+  if (!loggedIn) {
+    return (
+      <Link to={`/login?next=${encodeURIComponent(rawPath)}`} style={{ textDecoration: 'none', color: 'inherit' }}>
+        {inner}
+      </Link>
+    );
+  }
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      style={{ cursor: 'pointer' }}
+      onClick={() => {
+        Modal.info({
+          title: '暂无访问权限',
+          content: `您当前账号未在应用「${app.name}」的授权分组或名单内，请联系管理员开通。`,
+          okText: '我知道了',
+        });
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          Modal.info({
+            title: '暂无访问权限',
+            content: `您当前账号未在应用「${app.name}」的授权分组或名单内，请联系管理员开通。`,
+            okText: '我知道了',
+          });
+        }
+      }}
+    >
       {inner}
-    </a>
-  ) : (
-    <Link to="/login">{inner}</Link>
+    </div>
   );
 }
 
@@ -173,7 +204,7 @@ export function HomePage() {
               }}
             >
               {apps.map((a) => (
-                <AppTile key={a.id} app={a} />
+                <AppTile key={a.id} app={a} loggedIn={Boolean(me)} />
               ))}
             </div>
           </section>

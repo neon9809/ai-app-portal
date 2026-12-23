@@ -168,6 +168,58 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
   SESSION_TTL: {
     label: '会话有效期（秒）',
     group: '安全与限流', type: 'int', desc: '会话有效期（秒）', initial: () => String(config.sessionTtlSec), defaultsWork: true, advanced: true },
+  AUTO_TRUST_ENABLED: {
+    label: '浏览器渐进式自动信任',
+    group: '安全与限流',
+    type: 'bool',
+    desc: '开启后对常用浏览器按登录频次静默续期（免重复输密码与 MFA，退出登录或凭据变更立即连根吊销）',
+    initial: () => 'false',
+    defaultsWork: true,
+  },
+  PASSKEY_LOGIN_ENABLED: {
+    label: '登录页 Passkey 一键登录',
+    group: '安全与限流',
+    type: 'bool',
+    desc: '开启后在 HTTPS / 安全上下文登录页显示「使用 Passkey 一键登录」入口（局域网纯 HTTP 自动隐藏）',
+    initial: () => 'false',
+    defaultsWork: true,
+  },
+  SESSION_PENDING_TTL: {
+    label: '待验证短会话时效（秒）',
+    group: '安全与限流',
+    type: 'int',
+    desc: '完成密码校验但尚未完成 MFA 验证时的半登录态有效期（默认 300 秒）',
+    initial: () => '300',
+    defaultsWork: true,
+    advanced: true,
+  },
+  AUTO_TRUST_IDLE_DAYS: {
+    label: '自动信任最大闲置（天）',
+    group: '安全与限流',
+    type: 'int',
+    desc: '普通用户浏览器自动信任的最大连续闲置天数（超过未访问即自动失效）',
+    initial: () => '7',
+    defaultsWork: true,
+    advanced: true,
+  },
+  AUTO_TRUST_MAX_DAYS: {
+    label: '自动信任绝对上限（天）',
+    group: '安全与限流',
+    type: 'int',
+    desc: '普通用户最高档浏览器自动信任的绝对有效期上限（默认 30 天）',
+    initial: () => '30',
+    defaultsWork: true,
+    advanced: true,
+  },
+  AUTO_TRUST_ADMIN_MAX_DAYS: {
+    label: '管理员自动信任上限（天）',
+    group: '安全与限流',
+    type: 'int',
+    desc: '本地管理员浏览器自动信任的绝对上限（默认 1 天，封顶不超过 7 天）',
+    initial: () => '1',
+    defaultsWork: true,
+    advanced: true,
+  },
   POW_DIFFICULTY_BASE: {
     label: 'PoW 基础难度',
     group: '安全与限流', type: 'int', desc: 'PoW 基础难度（前导零位数）', initial: () => String(config.powDifficultyBase), defaultsWork: true, advanced: true },
@@ -240,7 +292,7 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
   TOPUP_TOKENS_PER_FEN: {
     label: '充值单价（token/分）',
     group: '计费', type: 'int',
-    desc: '充值单价：每 1 分钱到账的 token 数（100 = 1 元 1000 token）',
+    desc: '充值单价：每 1 分钱到账的 token 数（1000 = 1 元 100,000 token；10 = 1 元 1,000 token）',
     initial: () => '1000', defaultsWork: true },
   RATE_LLM_PER_MIN: {
     label: 'LLM 凭据限流（次/分）',
@@ -260,6 +312,12 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
   UPLOAD_MIN_FREE_MB: {
     label: '上传磁盘水位（MB）',
     group: '应用网关', type: 'int', desc: '数据卷剩余空间低于该值（MB）时拒绝新包上传，防解压写满盘拖垮整站；0 = 不检查', initial: () => '512', defaultsWork: true, advanced: true },
+  APP_KEEP_RELEASES: {
+    label: '应用保留版本数',
+    group: '应用网关', type: 'int', desc: '每个应用默认保留的历史版本快照数量（默认 5，自动清理更早的非当前版本目录）', initial: () => '5', defaultsWork: true, advanced: true },
+  BACKUP_KEEP_COUNT: {
+    label: '热备保留份数',
+    group: '应用网关', type: 'int', desc: 'SQLite 在线热备默认保留的最新快照份数（默认 7，超出自动清理旧包）', initial: () => '7', defaultsWork: true, advanced: true },
   PIP_INDEX_URL: {
     label: 'pip 索引源',
     group: '应用网关', type: 'string', desc: 'python 包第三方依赖（manifest.requirements）安装源；留空用官方 PyPI，国内建议镜像（如 https://pypi.tuna.tsinghua.edu.cn/simple）', initial: () => '', defaultsWork: true, advanced: true },

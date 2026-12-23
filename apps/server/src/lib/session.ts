@@ -8,11 +8,12 @@
 import type { Request, RequestHandler, Response } from 'express';
 import type Database from 'better-sqlite3';
 import { randomBytes } from 'node:crypto';
-import type { AuthState } from '@aap/shared';
+import { TRUST_COOKIE, type AuthState } from '@aap/shared';
 import { config } from '../config/index.js';
 import { getSqlite } from '../db/index.js';
 import { sha256Hex } from './passwords.js';
 import { getSettingInt } from './settings.js';
+import { disconnectSessionSockets, disconnectSessionsSockets } from '../gateway/wsproxy.js';
 import type { SessionUser } from '../types.js';
 
 export const hashToken = sha256Hex;
@@ -32,22 +33,30 @@ export function sessionTtlSec(): number {
   return getSettingInt('SESSION_TTL', 86400);
 }
 
-interface CookieOpts {
+export function cookiePath(): string {
+  return config.gatewayPrefix || '/';
+}
+
+export function isRequestSecure(req?: Pick<Request, 'secure' | 'protocol'> | null): boolean {
+  return Boolean(secureCookieOverride) || Boolean(req?.secure) || Boolean(config.trustProxy && req?.protocol === 'https');
+}
+
+export interface CookieOpts {
   httpOnly: true;
   sameSite: 'lax';
   maxAge: number;
-  path: '/';
+  path: string;
   secure?: true;
 }
 
-function cookieOptions(): CookieOpts {
+export function cookieOptions(req?: Pick<Request, 'secure' | 'protocol'> | null, ttlSec?: number): CookieOpts {
   const opts: CookieOpts = {
     httpOnly: true,
     sameSite: 'lax',
-    maxAge: sessionTtlSec() * 1000,
-    path: '/',
+    maxAge: (ttlSec ?? sessionTtlSec()) * 1000,
+    path: cookiePath(),
   };
-  if (secureCookieOverride) opts.secure = true;
+  if (isRequestSecure(req)) opts.secure = true;
   return opts;
 }
 
@@ -141,17 +150,26 @@ export function loadSessionByToken(token: string | undefined | null): SessionUse
 export function createSession(
   res: Response,
   user: { id: number },
-  opts: { ip?: string | null; userAgent?: string | null; authState?: AuthState; ttlSec?: number; grantStepUp?: boolean },
+  opts: {
+    ip?: string | null;
+    userAgent?: string | null;
+    authState?: AuthState;
+    ttlSec?: number;
+    grantStepUp?: boolean;
+    trustId?: number | null;
+    req?: Pick<Request, 'secure' | 'protocol'> | null;
+    now?: number;
+  },
 ): string {
   const token = generateToken();
-  const now = Date.now();
+  const now = opts.now ?? Date.now();
   const ttl = opts.ttlSec ?? sessionTtlSec();
   const expiresAt = now + ttl * 1000;
   const stepUpUntil = opts.grantStepUp ? now + stepUpTtlSec() * 1000 : null;
   const s = getSqlite();
   s.prepare(
-    `INSERT INTO sessions(token_hash, user_id, auth_state, step_up_until, created_at, last_seen_at, expires_at, ip, user_agent)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO sessions(token_hash, user_id, auth_state, step_up_until, created_at, last_seen_at, expires_at, ip, user_agent, trust_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     hashToken(token),
     user.id,
@@ -162,23 +180,93 @@ export function createSession(
     expiresAt,
     opts.ip ?? null,
     (opts.userAgent ?? '').slice(0, 255),
+    opts.trustId ?? null,
   );
   s.prepare('UPDATE users SET last_login_at = ?, last_ip = ? WHERE id = ?').run(now, opts.ip ?? null, user.id);
-  res.cookie(config.sessionCookieName, token, cookieOptions());
+  const reqObj = opts.req ?? (res as unknown as { req?: Pick<Request, 'secure' | 'protocol'> }).req;
+  res.cookie(config.sessionCookieName, token, cookieOptions(reqObj, ttl));
   return token;
 }
 
-/** 登出 / 踢下线共用：按 token 哈希删行 */
-export function destroySessionByToken(token: string | undefined | null): void {
-  if (!token) return;
-  getSqlite().prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
+/** 将会话绑定到自动信任记录 id */
+export function attachTrustToSession(token: string, trustId: number): void {
+  getSqlite().prepare('UPDATE sessions SET trust_id = ? WHERE token_hash = ?').run(trustId, hashToken(token));
 }
 
-/** 登录状态机推进：password_ok → full（MFA 验证通过） */
-export function upgradeSessionToFull(tokenHash: string): void {
+/** 登出 / 踢下线共用：按 token 明文删行并断开 WS */
+export function destroySessionByToken(token: string | undefined | null): void {
+  if (!token) return;
+  revokeSessionByHash(hashToken(token));
+}
+
+/** 按会话哈希撤销单条会话，同步清理关联自动信任并断开 WS */
+export function revokeSessionByHash(tokenHash: string): void {
+  const s = getSqlite();
+  const row = s
+    .prepare('SELECT trust_id FROM sessions WHERE token_hash = ?')
+    .get(tokenHash) as { trust_id: number | null } | undefined;
+  s.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  if (row?.trust_id != null) {
+    s.prepare('DELETE FROM browser_trusts WHERE id = ?').run(row.trust_id);
+  }
+  disconnectSessionSockets(tokenHash);
+}
+
+/**
+ * 统一吊销收口函数：撤销用户全部（或除当前外全部）会话 + 全部浏览器自动信任 + 实时断开 WS。
+ * 用于改密、重置密码、解绑 TOTP、删除 Passkey、禁用账号、角色变更、注销申请等 7 处安全敏感事件。
+ */
+export function revokeAllUserSessionsAndTrust(
+  userId: number,
+  exceptSessionHash?: string,
+  opts?: { revokePats?: boolean },
+): void {
+  const s = getSqlite();
+  const rows = (
+    exceptSessionHash
+      ? s.prepare('SELECT token_hash FROM sessions WHERE user_id = ? AND token_hash != ?').all(userId, exceptSessionHash)
+      : s.prepare('SELECT token_hash FROM sessions WHERE user_id = ?').all(userId)
+  ) as Array<{ token_hash: string }>;
+
+  if (exceptSessionHash) {
+    s.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(userId, exceptSessionHash);
+    s.prepare('UPDATE sessions SET trust_id = NULL WHERE token_hash = ?').run(exceptSessionHash);
+  } else {
+    s.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  }
+  s.prepare('DELETE FROM browser_trusts WHERE user_id = ?').run(userId);
+  if (opts?.revokePats) {
+    s.prepare('UPDATE user_pats SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(Date.now(), userId);
+  }
+  disconnectSessionsSockets(rows.map((r) => r.token_hash));
+}
+
+/**
+ * 登录状态机推进：password_ok → full（MFA 验证通过），强制轮换 32B 会话 Token 防 Session Fixation，
+ * 重置正式会话 TTL 并重种 aap_sid Cookie。
+ */
+export function upgradeSessionToFull(
+  req: Request,
+  res: Response,
+  oldTokenHash: string,
+  opts?: { grantStepUp?: boolean; trustId?: number | null },
+): { newToken: string; newHash: string; stepUpUntil: number | null } {
+  const newToken = generateToken();
+  const newHash = hashToken(newToken);
+  const now = Date.now();
+  const ttl = sessionTtlSec();
+  const expiresAt = now + ttl * 1000;
+  const stepUpUntil = opts?.grantStepUp !== false ? now + stepUpTtlSec() * 1000 : null;
   getSqlite()
-    .prepare("UPDATE sessions SET auth_state = 'full' WHERE token_hash = ?")
-    .run(tokenHash);
+    .prepare(
+      `UPDATE sessions
+       SET token_hash = ?, auth_state = 'full', expires_at = ?, last_seen_at = ?, step_up_until = ?, trust_id = ?
+       WHERE token_hash = ?`,
+    )
+    .run(newHash, expiresAt, now, stepUpUntil, opts?.trustId ?? null, oldTokenHash);
+  res.cookie(config.sessionCookieName, newToken, cookieOptions(req, ttl));
+  disconnectSessionSockets(oldTokenHash);
+  return { newToken, newHash, stepUpUntil };
 }
 
 /** 敏感操作步升认证：重验一次因子后 5 分钟内免重验（A3） */
@@ -190,8 +278,32 @@ export function markStepUp(tokenHash: string): number {
 }
 
 export function destroySession(req: Request, res: Response): void {
-  destroySessionByToken(req.cookies?.[config.sessionCookieName]);
-  res.clearCookie(config.sessionCookieName, { path: '/' });
+  const sidToken = req.cookies?.[config.sessionCookieName];
+  if (sidToken) {
+    revokeSessionByHash(hashToken(sidToken));
+  }
+  const trustToken = req.cookies?.[TRUST_COOKIE];
+  if (typeof trustToken === 'string' && trustToken) {
+    const th = hashToken(trustToken);
+    getSqlite().prepare('DELETE FROM browser_trusts WHERE token_hash = ? OR prev_token_hash = ?').run(th, th);
+  }
+  const base = cookiePath();
+  const clearSid: { path: string; httpOnly: true; sameSite: 'lax'; secure?: true } = {
+    path: base,
+    httpOnly: true,
+    sameSite: 'lax',
+  };
+  const clearTrust: { path: string; httpOnly: true; sameSite: 'lax'; secure?: true } = {
+    path: base === '/' ? '/api/auth' : `${base.replace(/\/+$/, '')}/api/auth`,
+    httpOnly: true,
+    sameSite: 'lax',
+  };
+  if (isRequestSecure(req)) {
+    clearSid.secure = true;
+    clearTrust.secure = true;
+  }
+  res.clearCookie(config.sessionCookieName, clearSid);
+  res.clearCookie(TRUST_COOKIE, clearTrust);
 }
 
 /** Express 中间件：装载 req.user（未登录保持 undefined） */
@@ -216,6 +328,7 @@ export function mustEnrollMfaFor(u: { kind: string; role: string; mfaEnabled: bo
 const FORCE_GATE_ALLOW: RegExp[] = [
   /^\/api\/auth\/me$/,
   /^\/api\/auth\/logout$/,
+  /^\/api\/auth\/recover$/,
   /^\/api\/auth\/change-password$/,
   /^\/api\/auth\/mfa(\/|$)/,
   /^\/api\/auth\/step-up(\/|$)/,

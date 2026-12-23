@@ -1,36 +1,38 @@
 # 开发者文档（DEVELOPMENT）
 
 > 面向本仓库的开发者。产品需求见 `ai-app-portal-docs/ai-app-portal-PRD-v0.3.1.md`，
-> 应用（.neon-aap）开发规范见 `ai-app-portal-docs/app-develop.skill-v0.2.md`。
+> 应用（.neon-aap）开发规范见 `ai-app-portal-docs/app-develop.skill-v0.3.md`。
 
 ## 1. 架构总览
 
 ```
 用户 ──HTTPS──▶ ai-app-portal（Express 4 + TS，端口 8080/8443）
                   ├─ 门户 SPA（React 18 + Vite，生产由 server 托管 / 开发走 Vite 5173 代理）
-                  ├─ 应用网关 /app/<id>/  ──▶ 反代上游（Dify/Streamlit…）或 托管 HTML 应用
-                  │        └─ WS upgrade / SSE 零缓冲 / passUser 身份注入（X-AAP-Identity）
+                  ├─ 应用网关 /app/<id>/  ──▶ 反代上游（Dify/Streamlit…）或 托管应用（releases/current + appdata/）
+                  │        └─ WS upgrade（会话联动断连）/ SSE 零缓冲 / passUser 身份注入（X-AAP-Identity）
                   ├─ LLM 网关 /v1/* ──▶ 多上游 failover ──▶ OpenAI 兼容上游（智谱/阿里/vLLM…）
-                  ├─ 账号/订阅/计费/卡券码/运营（SQLite + Drizzle）
+                  ├─ 内置 MCP Server /api/mcp ──▶ Streamable HTTP（PAT 鉴权，Agent 拉规范与直推发布）
+                  ├─ 账号/无感渐进信任/订阅/计费/卡券码/在线热备（SQLite + Drizzle）
                   └─ 通知通道（SMTP / Resend / 日志兜底）
 ```
 
-- 单进程单机语义：WS 会话、LLM 挑战、限流桶均在进程内；数据（SQLite/证书/密钥/托管应用/包）在 `DATA_DIR`（默认 `apps/server/data`，Docker 为 `/data`）。
-- 前后端契约单一来源：`packages/shared`（类型 + 常量）。
+- 单进程单机语义：WS 会话、LLM 挑战、限流桶均在进程内；数据（SQLite/证书/密钥/持久化 `appdata/`/版本代码 `appsites/`/热备 `backups/`）在 `DATA_DIR`（默认 `apps/server/data`，Docker 为 `/data`）。
+- 前后端契约单一来源：`packages/shared`（类型 + 常量 + `sanitizeNextPath` / `parseUserAgent`）。
 
 ## 2. 开发命令
 
 ```bash
 pnpm install
-pnpm dev            # server:8080（tsx watch）+ web:5173（Vite，代理 /api 与 /app）
-pnpm build          # shared → server → web（生产产物 apps/web/dist）
-pnpm test           # 服务端测试（vitest，16 个文件 176 用例）
-pnpm test:e2e       # Playwright 端到端（自动拉起真实服务 + mock 上游）
-pnpm typecheck      # 全仓类型检查
-pnpm db:generate    # drizzle-kit 生成迁移（schema 变更后必跑）
+pnpm dev                        # server:8080（tsx watch）+ web:5173（Vite，代理 /api 与 /app）
+pnpm build                      # shared → server → web（生产产物 apps/web/dist）
+pnpm test                       # 服务端测试（vitest，20 个文件 200 用例）
+pnpm test:e2e                   # Playwright 端到端（自动拉起真实服务 + mock 上游）
+pnpm typecheck                  # 全仓类型检查
+pnpm db:generate                # drizzle-kit 生成迁移（schema 变更后必跑）
+pnpm --filter @aap/server backup # SQLite VACUUM INTO 在线一致性热备（可配 cron）
 ```
 
-要求 Node ≥ 22。测试相互隔离：`setupTestDb()` 建临时库跑迁移，vitest forks 池隔离模块图。
+要求 Node ≥ 22。测试相互隔离：`setupTestDb()` 建临时目录与独立 `dataDir`/`master.key` 跑迁移，vitest forks 池隔离模块图。
 
 ## 3. 配置体系（两层）
 

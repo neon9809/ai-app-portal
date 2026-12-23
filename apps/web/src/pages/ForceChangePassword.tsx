@@ -22,10 +22,11 @@ export function ForceChangePasswordPage() {
       message.success('密码已更新');
       // 重算强制流标记后再分流：仅 mustEnrollMfa（未绑 MFA 的 local admin）继续绑 MFA，
       // 普通用户不强制绑，直接回门户（曾写死跳 /mfa-setup 致普通用户被误带入绑定页）
-      const me = await refetch();
+      const refreshed = await refetch();
+      const nextMe = refreshed.data?.me;
       redirect({
-        mustChangePassword: me.data?.mustChangePassword ?? false,
-        mustEnrollMfa: me.data?.mustEnrollMfa ?? false,
+        mustChangePassword: nextMe?.mustChangePassword ?? false,
+        mustEnrollMfa: nextMe?.mustEnrollMfa ?? false,
       });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '修改失败');

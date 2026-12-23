@@ -33,7 +33,7 @@
 ```bash
 pnpm install
 pnpm dev          # server: http://localhost:8080 · web: http://localhost:5173
-pnpm test          # 单元/集成测试（服务端 16 个文件 176 用例）
+pnpm test          # 单元/集成测试（服务端 20 个文件 200 用例）
 pnpm test:e2e     # Playwright 端到端（自动起真实服务 + mock 上游）
 pnpm typecheck    # 全部类型检查
 ```
@@ -50,20 +50,21 @@ push 到 `main` 或打 `v*` tag 时，GitHub Actions 自动：
 
 ## 核心能力（当前实现）
 
-- **应用网关**：`/app/<id>/` 路径反代（HTML 改写 / `<base>` / fetch+XHR+script 猴补丁 / 路径穿越防御 / SSE 零缓冲），**WebSocket 透传**（HTTP+HTTPS 双通道），passUser 签名身份注入（X-AAP-Identity）
-- **门户托管应用**：简单 HTML 页直接粘贴接入；上传 `.neon-aap` 包自动校验 manifest 并提取字段；包上传即自动签发网关凭据（加密保管，运行时注入；未声明 `llm` 能力的包凭据仅用于出站代理，LLM 调用在网关侧按能力声明闸拒绝）；manifest `env` 声明环境变量/机密（必填/可选/格式校验/默认值），归属者或管理员在门户填值、密钥加密存储（只写不读），沙箱启动时注入进程环境变量
-- **LLM 网关**：OpenAI 兼容 `/v1/chat/completions`（流式）+ `/v1/models`；多上游按优先级+权重 failover；网关凭据（SHA-256 存储/可吊销/限流），**能力声明闸**对 `/v1` 直连与沙箱代理双侧强制（manifest 未声明 `llm` 一并 403）；用户级+应用级计量（append-only 账本）、余额预检 402、预估事后校正；沙箱调用支持平台默认模型与生成上限（`LLM_DEFAULT_MODEL` / `LLM_SANDBOX_MAX_TOKENS`，0=不限）、上游连通性一键测试；**无归因调用默认拒绝**（`LLM_UNATTRIBUTED_POLICY` 可放行）
-- **账号与安全**：本地账号+注册（验证码 SMTP/Resend/日志兜底、邀请码事务化防双花、Turnstile）、MFA（TOTP+Passkey，绑定新因子需步升）、OIDC 单点登录（PKCE）、登录防爆破（IP+账号双维度）+IP 封禁累犯倍增+PoW、步升认证（登录即授窗口）、审计日志、敏感配置 AES-GCM 落盘、HTTPS 启用即挂 HSTS
-- **订阅与计费**：功能订阅套餐（开通即入分组、到期自动降级）、额度充值与**卡券码兑换**（manual 确认渠道，支付渠道 adapter 可扩展）、运营面板（订单确认/排行/成本毛利）
-- **可见性模型**：公开 / 需登录 / 指定分组与账号 / 仅自己（用户自建应用默认私有，门户对他人隐藏）
-- **统一页面元素**：所有托管/代理应用右上角自动注入「应用门户 / 个人中心 / 退出登录」（portal-chrome.js，幂等失败静默），覆盖 HTML 托管、persistent 反代直连与沙箱外壳层三条通道
+- **内置 MCP Server & Agent 一键直推**：原生提供 `/api/mcp`（Streamable HTTP JSON-RPC 2.0 + 步升签发 `aap_pat_*` 个人访问令牌，固定最小作用域 `mcp:publish`），暴露 `get_portal_spec` / `validate_app_package` / `publish_app` / `list_my_apps` 4 个工具与 2 个资源；前端提供 `/agent-publish` 专门页一键复制 MCP 服务器配置与开箱提示词，Agent 发布的包默认严格私有，验收后可一键提审开放给同事
+- **应用网关**：`/app/<id>/` 路径反代（HTML 改写 / `<base>` / fetch+XHR+script 猴补丁 / 路径穿越防御 / SSE 零缓冲），**WebSocket 透传与会话联动实时断连**（HTTP+HTTPS 双通道），passUser 签名身份注入（X-AAP-Identity）
+- **门户托管与多版本隔离**：持久化数据区（`data/appdata/<id>/{app.sqlite,storage}`）与只读版本代码区（`data/appsites/<id>/{current,releases/<relId>}`）物理分离，支持存量应用自动无损迁移、无版本号/重名兜底、全通道（管理/用户/MCP）独立 `.deps/` 依赖安装、已公开应用推新版待审不停服与一键版本回滚；Linux 容器支持 `bubblewrap + prlimit` 文件系统与进程隔离（无 userns/macOS 自动优雅降级）；SQLite `VACUUM INTO` 在线一致性热备（后台面板与 `pnpm --filter @aap/server backup` CLI）
+- **LLM 网关**：OpenAI 兼容 `/v1/chat/completions`（流式）+ `/v1/models`；多上游按优先级+权重 failover；网关凭据（SHA-256 存储/可吊销/限流），**能力声明闸**对 `/v1` 直连与沙箱代理双侧强制；用户级+应用级计量（append-only 账本）、余额预检 402、预估事后校正；沙箱调用支持平台默认模型与生成上限；**无归因调用默认拒绝**
+- **账号与安全**：`master.key` 原子创建与 fail-closed 防覆盖；本地账号+注册、MFA（TOTP+Passkey+恢复码+步升认证+升格轮换 Token）、OIDC 单点登录（PKCE + `?next=` 回跳）、后台可选**无感渐进式浏览器自动信任**（1d→7d→30d 阶梯与 15s 多标签并发宽限、退出即连根清除、7 处凭据/角色变更联动全吊销）、可选 Passkey 一键登录、Cookie `Secure` 协议自适应（局域网纯 HTTP 无阻）、移除 `GET /logout` 防 CSRF、前端四态容错与多标签 `BroadcastChannel` 同步
+- **订阅与计费**：功能订阅套餐（开通即入分组、到期自动降级）、额度充值前后端报价统一与 `409 QUOTE_CHANGED` 锁价、**卡券码兑换**、运营面板（订单确认/排行/成本毛利）
+- **可见性模型与审核解耦**：公开 / 需登录 / 指定分组与账号（空 ACL fail-closed 拒绝）/ 仅自己；审核通过显式选择可见性与 ACL，不再默认公开发布
+- **统一页面元素**：所有托管/代理应用右上角自动注入胶囊悬浮条（应用门户 / 切换应用 / 剩余额度徽标 / 个人中心 / 用户名 / POST 退出登录，`<4KB` 零依赖）
 
 ## 里程碑
 
 - **M1 门户可用** ✅：路径反代（HTTP+WS/SSE）、自动 HTTPS、本地账号+注册、MFA、用户中心、管理后台、Docker/FPK 分发
 - **M2 LLM 网关** ✅：OpenAI 兼容端点（含流式）、多上游路由与 failover、网关凭据、用户级+应用级计量与预检、OIDC SSO
 - **M3 计费闭环** ✅：功能订阅×分组可见性、额度充值与卡券码、结算对账+到期降级、运营面板
-- **M4 生态** ◐：Python 沙箱运行时（invoked 全链路 + persistent 拉起/回收/重启 + **HTTP/WS 反代透传**）、用户上传默认私有 + 审核流（审核门禁进 canAccess，未审新版对非归属者不可见）、**包签名信任链（Ed25519，官方签名免审）**、**用户包 iframe 沙箱（PRD G1：opaque origin，禁同源 cookie 面）**、统一页面元素注入（沙箱外壳层）；**沙箱内 LLM 调用已闭环归因到调用者**（环境/请求身份 → 平台代理验签 → 网关预检扣费）。剩 aap-dev 完整版。**沙箱隔离现状**：SDK 出网的受控通道为平台 egress 代理（manifest 白名单 + **解析后 IP 私网段复核**逐跳校验），runner 内置 Python 层出站守卫（直连仅放行平台地址，`AAP_NET_GUARD=0` 关闭），容器内可设 `SANDBOX_UID/GID` 降权运行（compose 已注记推荐开启）；进程级禁网、CPU/内存限额与 ns/cgroups 硬隔离待补，第三方包须先经审核再放开可见性
+- **M4 生态 & v0.3 闭环** ✅：Python 沙箱运行时（invoked + persistent HTTP/WS 反代 + `bubblewrap/prlimit` 隔离）、持久化数据与多版本快照回滚、在线热备、无感渐进自动信任、Ed25519 签名免审、用户包 iframe 沙箱、原生 MCP Server（`/api/mcp`）与 `/agent-publish` Agent 一键直推工作流（配套 `app-develop.skill-v0.3.md`）
 
 详见 `ai-app-portal-docs/ai-app-portal-PRD-v0.3.1.md`；开发者文档见 `docs/DEVELOPMENT.md`。
 

@@ -22,7 +22,7 @@ interface DocFile {
   title: string;
 }
 
-const SKILL_FILE = 'app-develop.skill-v0.2.md';
+const SKILL_FILES = ['app-develop.skill-v0.3.md', 'app-develop.skill-v0.2.md'];
 const DOCS: DocFile[] = [
   { file: 'README.md', title: '平台使用说明（README）' },
   { file: 'app-develop-internal.skill.md', title: '平台实现与架构约定' },
@@ -54,13 +54,22 @@ function readDoc(file: string): string | null {
   }
 }
 
+/** 读取最新应用开发规范（v0.3 优先，缺省回退 v0.2），供 /api/dev/guide 与 /api/mcp 共用 */
+export function readPortalSkillMd(): { file: string; content: string } | null {
+  for (const f of SKILL_FILES) {
+    const content = readDoc(f);
+    if (content) return { file: f, content };
+  }
+  return null;
+}
+
 guideRouter.get('/dev/guide', requireAuth, (_req, res) => {
-  const skillMd = readDoc(SKILL_FILE);
-  if (!skillMd) {
+  const hit = readPortalSkillMd();
+  if (!hit) {
     res.status(404).json({ error: { code: 'GUIDE_NOT_FOUND', message: '开发指南文件未随部署包提供' } });
     return;
   }
-  res.json({ skillMd });
+  res.json({ skillMd: hit.content, file: hit.file });
 });
 
 guideRouter.get('/dev/docs', requireAdmin, (_req, res) => {

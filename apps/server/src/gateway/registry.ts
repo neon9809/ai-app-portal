@@ -5,9 +5,8 @@
  */
 import { eq } from 'drizzle-orm';
 import { getDb } from '../db/index.js';
-import { apps } from '../db/schema.js';
+import { apps, appAcl, appReleases } from '../db/schema.js';
 import { decryptSecret } from '../lib/cryptoSecrets.js';
-import { appAcl } from '../db/schema.js';
 import { userGroupIds } from '../lib/groups.js';
 import { config } from '../config/index.js';
 
@@ -101,14 +100,29 @@ function isAdminUser(user: { role: string } | null | undefined): boolean {
   return Boolean(user && user.role === 'admin');
 }
 
+/** 判断是否处于「线上 current 仍为已审旧版、仅新版本快照在等待审核」的无停服过渡态 */
+function hasStagedPendingUpdate(appId: string): boolean {
+  const rows = getDb()
+    .select({ id: appReleases.id, isCurrent: appReleases.isCurrent })
+    .from(appReleases)
+    .where(eq(appReleases.appId, appId))
+    .all();
+  if (rows.length < 2) return false;
+  const cur = rows.find((r) => r.isCurrent);
+  if (!cur) return false;
+  // 存在比当前生效版更新且未激活的待审快照
+  return rows.some((r) => !r.isCurrent && r.id > cur.id);
+}
+
 /**
  * 可见性模型（P）：
  *  - public：全员（含匿名）
  *  - login：全部登录用户
- *  - restricted：登录 + 指定分组/指定账号任一命中；ACL 为空 = 全部登录用户；归属者与管理员始终可见
+ *  - restricted：登录 + 指定分组/指定账号任一命中；ACL 为空一律拒绝（fail-closed）；归属者与管理员始终可见
  *  - private：仅归属者（用户自建应用默认）
  * 审核门禁（G3/G4）：pending/rejected 的应用仅归属者与管理员可访问——
- * 否则已公开应用推未审新版即对全员生效（渗透测试 P1-6 实锤利用路径）。
+ * 例外：已上线应用推送未审新版进入多版本待审快照时（hasStagedPendingUpdate），
+ * 线上 current 仍指向已审核的旧版，允许原授权用户继续使用旧版不停服。
  * reviewStatus='none' 视为免审（历史/管理员自建/官方签名通道外的默认态）。
  */
 export function canAccess(
@@ -116,8 +130,11 @@ export function canAccess(
   user: { id: number; authState: string; role: string } | null | undefined,
 ): boolean {
   if (isAdminUser(user)) return true;
-  if ((app.reviewStatus === 'pending' || app.reviewStatus === 'rejected') &&
-      !(user && user.authState === 'full' && app.ownerUserId === user.id)) {
+  const stagedPending = app.reviewStatus === 'pending' && app.enabled && hasStagedPendingUpdate(app.id);
+  if (
+    ((app.reviewStatus === 'pending' && !stagedPending) || app.reviewStatus === 'rejected') &&
+    !(user && user.authState === 'full' && app.ownerUserId === user.id)
+  ) {
     return false;
   }
   switch (app.visibility) {
@@ -131,7 +148,7 @@ export function canAccess(
       if (!user || user.authState !== 'full') return false;
       if (app.ownerUserId === user.id) return true;
       const acl = aclOf(app.id);
-      if (acl.allowGroupIds.length === 0 && acl.allowUserIds.length === 0) return true;
+      if (acl.allowGroupIds.length === 0 && acl.allowUserIds.length === 0) return false;
       if (acl.allowUserIds.includes(user.id)) return true;
       const groupIds = userGroupIds(user.id);
       return acl.allowGroupIds.some((g) => groupIds.has(g));
@@ -141,10 +158,14 @@ export function canAccess(
   }
 }
 
-/** 门户卡片是否对该用户展示（private 且非归属者/管理员 → 隐藏；待审/驳回对非归属者同样隐藏） */
+/** 门户卡片是否对该用户展示（private 且非归属者/管理员 → 隐藏；待审/驳回对非归属者同样隐藏，已上线旧版待审新版除外） */
 export function isVisibleInPortal(app: AppRow, user: { id: number; role: string } | null | undefined): boolean {
   if (isAdminUser(user)) return true;
-  if ((app.reviewStatus === 'pending' || app.reviewStatus === 'rejected') && app.ownerUserId !== user?.id) {
+  const stagedPending = app.reviewStatus === 'pending' && app.enabled && hasStagedPendingUpdate(app.id);
+  if (
+    ((app.reviewStatus === 'pending' && !stagedPending) || app.reviewStatus === 'rejected') &&
+    app.ownerUserId !== user?.id
+  ) {
     return false;
   }
   if (app.visibility !== 'private') return true;
