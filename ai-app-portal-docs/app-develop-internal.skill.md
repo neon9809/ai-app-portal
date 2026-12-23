@@ -1,11 +1,13 @@
 ---
 name: app-develop-internal
 description: "涉及网关 / LLM 网关 / 沙箱 / 计费 / 账号安全的架构设计或 ADR 复核，或 .neon-aap 接口面（manifest / aap.*）契约变更时用。常规 bug 修复、UI/文案/测试改动不需要。"
-version: 2.3.2
+version: 2.4.0
 ---
 
 # ai-app-portal（AI应用门户）开发指南
 
+> v2.4.0 变更：对齐平台 v0.3 与 `app-develop.skill-v0.3.md`——补齐安全基线（`master.key` 防覆盖、审核解耦、空 `restricted` fail-closed、POST 登出、报价锁价）、无感渐进式自动信任与会话全生命周期联动、应用数据物理隔离/多版本快照回滚、`bubblewrap + prlimit` 沙箱隔离、SQLite 在线热备、内置 MCP Server（`/api/mcp` + `user_pats` + `/agent-publish`），以及飞牛 FPK 统一网关 + 独立端口双入口（ADR-8 更新）。
+>
 > v2.3.2 变更：触发描述收窄并更名 app-develop-internal（避免与包作者规范同名）；PRD 指针修正为仓库真实路径；§9.5 压缩为实现要点（细节归 docs/DEVELOPMENT.md §9 单一来源）；§十 状态快照校正（ed25519 免审、persistent WS 透传均已实装；易过期的测试计数移除）。
 >
 > v2.3.1 变更：§二 补两条实测经验——persistent 沙箱反代剥 /app/<id> 前缀（下发 x-forwarded-prefix、Location 镜像回写）；HTTPS_REDIRECT 按 loopback Host 豁免（沙箱内部 POST 曾被 302→GET 打断全部出站）。
@@ -22,16 +24,16 @@ Neon 的 OSS 项目：自托管 AI 应用网关 + 门户，中文名「AI应用�
 | # | 决策 |
 |---|---|
 | 1 | **仅路径模式路由，子域名路由不做**（硬决策） |
-| 2 | **WebSocket 透传在 P0**（AI 聊天应用依赖；`upgrade` 事件 → 路径匹配 → 鉴权 → TCP 双向管道） |
+| 2 | **WebSocket 透传在 P0**（AI 聊天应用依赖；`upgrade` 事件 → 路径匹配 → 鉴权 → TCP 双向管道，且按会话实时断连） |
 | 3 | **语言 Node.js/TypeScript**（复用参考实现已验证逻辑；ACME 用 acme-client） |
 | 4 | **单组织**，不做多租户/白标 |
 | 5 | **计费双线**：会员订阅（×应用可见性）+ token 充值（LLM 用量，池式扣减）；不做任意 SQL 级按量账单 |
 | 6 | **品牌全数据化**：logo/站名/主题/页脚/ICP+公安备案号组件；内置 ≥6 套主题（复用 fnos-dashboard 主题方法论） |
-| 7 | **分发两手抓（2026-09 定稿）**：飞牛 FPK = **原生形态**（载荷 `deploy/native` 自包含包 + `install_dep_apps=python312`，SQLite 内置，不用飞牛 database）+ Docker（非飞牛用户，DATABASE_URL/SQLite 均可）；**两形态都是端口主入口**（FPK 端口向导化 wizard_port），路径行为完全一致 |
-| 8 | **飞牛桌面图标 = 纯快捷方式（2026-09 定稿）**：type=url 端口入口新标签页打开面板，**不经统一网关**（跨源 iframe 会被门户 frame-ancestors 拦截，不放行）；面板与全部业务都走门户自有端口与账号体系（不消费 X-Trim-* 身份头、不做 NAS 管理员免密建会话——原 F3 免密通道废弃；网关 socket/前缀能力服务端保留休眠） |
+| 7 | **分发两手抓**：飞牛 FPK = **原生形态**（载荷 `deploy/native` 自包含包 + `install_dep_apps=python312`，SQLite 内置，不用飞牛 database）+ Docker（非飞牛用户，DATABASE_URL/SQLite 均可） |
+| 8 | **飞牛 FPK 统一网关 + 独立端口双入口（v0.3 升级）**：桌面图标走飞牛统一网关同源 `iframe`（`gatewayPrefix=/app/ai-app-portal` + `gatewaySocket=app.sock` 0666，与飞牛桌面同源，天然兼容 `frame-ancestors 'self'`，服务端运行时注入 `window.__AAP_BASE__` 并按请求隔离 Cookie 路径）；同时保留独立 TCP 端口（`wizard_port` 默认 8080）供局域网/MCP/ACME 直连；全部业务鉴权仍走门户自有账号体系（**绝不消费 `X-Trim-*` 身份头**） |
 | 9 | **公用设施集中配置**：数据库（平台 DAL 统一访问，应用不直连）/ LLM 网关 / 反向代理，应用零配置受益 |
 | 10 | **管理面板体验是 P0 验收硬指标**（详见下文 E 要求） |
-| 11 | **首次初始化（2026-09 定稿）**：FPK 与 Docker 同流程 = 首启随机初始密码落数据目录 `app.log`（Docker 为容器日志 + data/ 一次性凭据文件）→ 登录强制改密。收敛到同一份 checklist；admin 强制 MFA 不可关 |
+| 11 | **首次初始化**：FPK 与 Docker 同流程 = 首启随机初始密码落数据目录 `app.log`（Docker 为容器日志 + data/ 一次性凭据文件）→ 登录强制改密。收敛到同一份 checklist；admin 强制 MFA 不可关 |
 
 ## 二、路径模式反代的坑与解法（核心经验，office-tool 实战验证）
 
@@ -151,9 +153,9 @@ M1–M4 核心已交付；测试数与实装明细以 `docs/DEVELOPMENT.md` 为�
 - **已实装**：路径反代全套（§二）、WS 双通道、passUser 自动签发/注入、自动 HTTPS（PEM 热替换 + ACME HTTP-01 + 续期）、本地账号+注册（验证码 SMTP/Resend/日志兜底 + 邀请码 + Turnstile 接口）、MFA（TOTP/Passkey/恢复码/步升/状态机）、用户中心四区、管理后台（总览/站点设置/应用管理/用户与注册/安全/通知通道/证书/LLM 网关/运营 九个功能域选项卡 + 左侧竖向首配向导）、Docker/FPK/CI(ghcr 多架构+FPK Release)、OIDC SSO（PKCE）
 - **M2 LLM 网关**：`/v1/chat/completions`（流式透传+末帧 usage 捕获）、`/v1/models` 聚合；凭据 `aapk_*`（SHA-256 存储、可吊销、按凭据限流）；路由 priority+加权 failover；`llm_ledger` append-only 账本 + `llm_balance_cache` 预检（402）+ 事后校正；结算循环每分钟对账；凭据对全部包上传即自动签发（AAP_TOKEN 同时是 egress 出站凭据；tokenEnc 加密保管，`getAppLlmProvision` 供 M4 运行时注入），LLM 花费面由 `appLlmAllowed` 按 manifest.capabilities 在 `/v1` 直连与 `/api/aap/llm/chat` 双侧闸（审计 F1：签发广度与能力闸解耦，勿改回「未声明不签发」——会断非 llm 包出站）；应用删除连带吊销全部网关凭据
 - **M3 计费**：功能订阅套餐（开通入分组/续费顺延/到期自动降级出组）；额度充值与**卡券码**（AAP-XXXX-XXXX-XXXX，原子兑换防双花，可作废/设有效期）；运营面板（套餐 CRUD/订单确认/余额消耗排行/应用热度/成本毛利）；manual 支付渠道首发（adapter 接口可扩）
-- **可见性模型（P）**：public / login / restricted（ACL：分组或账号任一命中，空=全部登录用户）/ private（仅归属者，用户自建默认，门户对他人隐藏）；用户分组 = 订阅等级载体
+- **可见性模型（P + v0.3）**：public / login / restricted（ACL：分组或账号任一命中，空 ACL 一律 fail-closed 拒绝并返回 400 `ACL_EMPTY`）/ private（仅归属者，用户自建与 MCP 直推默认，门户对他人隐藏）；用户分组 = 订阅等级载体
 - **通知通道**：MAIL_PROVIDER = smtp | resend（Resend 仅需 API Key，from 留空用沙箱发件人）；日志兜底（内网离线）；`SHOW_TOPUP_PANEL` 可隐藏用户充值面板
-- **统一页面元素（已实装）**：`portal-chrome.js` 注入所有代理/托管 HTML（应用门户/个人中心/退出登录+用户名，GET /api/auth/logout?next= 回跳）；幂等失败静默
+- **统一页面元素（已实装）**：`portal-chrome.js` 注入所有代理/托管 HTML（应用门户 / 切换应用 / 剩余额度徽标 / 个人中心 / 用户名 / POST `/api/auth/logout` 退出登录，已删 `GET /api/auth/logout` 防 CSRF）；幂等失败静默
 - **管理后台体验（P）**：九个功能域选项卡（总览/站点设置/应用管理/用户与注册/安全/通知通道/证书/LLM 网关/运营）+ 左侧竖向首配向导（可收起，完成自动隐藏）；设置项控件化（choiceLabels 下拉/bool 开关/int 数字框/取色器/密码+审计查看）与 `exclusiveOf` 互斥渲染（SMTP vs Resend）；展示降噪（短标签+tooltip 收纳描述与配置键，仅 defaultsWork=false 显示「需配置」）；密钥查看端点 `GET /api/admin/secrets/:key`（记审计）
 - **LLM 凭据签发已收敛为自动**：包上传即自动签发运行时凭据（tokenEnc 加密保管，运行时按 appId 注入；未声明 llm 的包凭据仅服务 egress，LLM 调用被网关能力闸 403），管理端手动签发表单已移除，仅保留凭据列表与吊销；用户调额入口在运营面板
 - **更名记录**：X-Office-*→X-AAP-*；WEBUI_SIGN_SECRET→AAP_SIGN_SECRET（settings 表，首启随机/env 初值，管理端高级项可查看需审计）；邮件通道→通知通道；会员→功能订阅

@@ -68,14 +68,13 @@ journalctl -u ai-app-portal -f        # 首次启动日志里有管理员凭据
 ## 安全基线（与 Docker 形态同一条红线）
 
 **开放注册 + 允许用户上传包的部署必须以非特权用户运行**（上面的
-`User=aap` 即此目的）：沙箱进程级硬隔离未实装，包代码可读「同用户可访问
-的文件系统」——用专用低权用户跑服务，包能摸到的就只有数据目录。
-Docker 形态的 `SANDBOX_UID/GID=10001` 在原生形态下由 systemd `User=` 等价承担。
+`User=aap` 即此目的），并建议安装 `bubblewrap`（`sudo apt install bubblewrap`）：
+- 宿主机存在 `bubblewrap` 与 `prlimit` 时，沙箱在默认 `SANDBOX_BWRAP=auto` 下自动启用应用间挂载命名空间与 PID/内存/进程数隔离（代码目录只读，仅可写本应用的 `data/appdata/<appId>`，主库与 `master.key` 物理不可见）；
+- 若宿主机未装 `bubblewrap` 或内核禁用了 userns，自动优雅回退并收紧目录权限，此时由专用低权用户 `User=aap` 兜底（等价 Docker 的 `SANDBOX_UID/GID=10001`）。
 
-## 已知差异（相对 Docker 形态）
+## 运维与已知差异（相对 Docker 形态）
 
-- 沙箱包需要额外 Python 库（如示例 ip-analyzer 用 flask）时，需在主机
-  `pip install`/`apt install python3-flask`——镜像内预装的部分不再自带
-- 升级 = 解压新版本包替换程序文件（数据目录勿动）；无镜像版本管理
-- fnOS 应用中心对「非 Docker 类」包的支持待与官方文档核实（fpk README
-  待确认清单）；当前以 systemd / 手动方式运行，不改用统一网关桌面入口
+- 第三方 Python 依赖走 manifest `requirements` 声明制，在管理后台、用户自主提交与 MCP 直推全通道均自动安装到当前版本快照的 `.deps/` 目录；预置 `flask` 由 `start.sh` 启动时自动补装
+- **在线热备**：支持管理后台「数据备份」面板或命令行 `DATA_DIR=/var/lib/ai-app-portal ./bin/node dist/cli/backup.js`（SQLite `VACUUM INTO` 一致性热备，可配 cron）
+- 升级 = 解压新版本包替换程序文件（`DATA_DIR` 下 `app.db`、`master.key`、`appdata/`、`appsites/` 勿动）
+- 飞牛 fnOS 场景请直接使用 `deploy/fpk/build-fpk.sh` 打出的 `.fpk` 包（以本原生包为载荷，已原生支持**飞牛统一网关 `/app/ai-app-portal` + `app.sock` 同源内嵌**与独立端口双入口）
