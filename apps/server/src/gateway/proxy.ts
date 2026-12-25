@@ -359,12 +359,14 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
       if (dir && !dir.endsWith('/')) dir += '/';
       const baseTag = `<base href="${prefix}/${dir}">`;
       // 猴补丁：a) 剥代理前缀让 history 路由匹配；b) 同源根绝对路径请求
-      // （SPA 的后端 API、Next.js chunk 等）全部改写进代理前缀，但豁免门户自身悬浮条与鉴权路径
+      // （SPA 的后端 API、Next.js chunk 等）全部改写进代理前缀，仅豁免门户自身脚本与悬浮条接口
+      // （注意绝不可豁免 /api/auth/，否则反代上游自身的 /api/auth/* 认证接口会被劫持到门户；
+      //  portal-chrome.js 已统一通过 window.__aapNativeFetch 绕过补丁调用门户 /api/auth/logout）
       const routeFix = `<script>(function(){
   try{
     var PREFIX=${JSON.stringify(prefix)};
     var BASE=${JSON.stringify(portalBase)};
-    var isPortal=function(u){return u===BASE+"/portal-chrome.js"||u.indexOf(BASE+"/api/portal/chrome-context")===0||u.indexOf(BASE+"/api/auth/")===0;};
+    var isPortal=function(u){return u===BASE+"/portal-chrome.js"||u.indexOf(BASE+"/api/portal/chrome-context")===0;};
     if(location.pathname.indexOf(PREFIX)===0){var p=location.pathname.slice(PREFIX.length)||"/";history.replaceState(history.state,"",p+location.search+location.hash);}
     var isAbs=function(u){return typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(PREFIX)!==0&&!isPortal(u);};
     var fix=function(u){return isAbs(u)?PREFIX+u:u;};

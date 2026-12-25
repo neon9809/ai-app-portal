@@ -207,11 +207,45 @@ describe('Batch 1: Logout CSRF 修复与悬浮条上下文', () => {
     const anonRes = await fetch(`${baseUrl}/api/portal/chrome-context`);
     expect(((await anonRes.json()) as { user: unknown }).user).toBeNull();
 
-    // portalChromeJs 体积 < 4KB 且走 POST logout
+    // portalChromeJs 体积 < 4KB、走 POST logout 且用 __aapNativeFetch 绕过反代猴补丁
     const js = portalChromeJs();
     expect(Buffer.byteLength(js, 'utf8')).toBeLessThan(4096);
     expect(js).toContain("method:'POST'");
+    expect(js).toContain('window.__aapNativeFetch');
     expect(injectChrome('<html><body>hi</body></html>', 'demo')).toContain('data-aap-base=');
+
+    // 反代上游 HTML 注入的 routeFix 绝不可豁免 /api/auth/（防劫持上游应用自身的 /api/auth/* 身份接口）
+    const mockUp = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head></head><body>ok</body></html>');
+    });
+    await new Promise<void>((r) => mockUp.listen(0, '127.0.0.1', r));
+    try {
+      const upPort = (mockUp.address() as { port: number }).port;
+      const now = Date.now();
+      getDb()
+        .insert(apps)
+        .values({
+          id: 'up-auth-test',
+          name: 'UpstreamAuthTest',
+          visibility: 'login',
+          kind: 'upstream',
+          upstream: `http://127.0.0.1:${upPort}`,
+          passUser: true,
+          enabled: true,
+          reviewStatus: 'none',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      const proxied = await fetch(`${baseUrl}/app/up-auth-test/`, { headers: { cookie: userCookie } });
+      expect(proxied.status).toBe(200);
+      const html = await proxied.text();
+      expect(html).toContain('window.__aapNativeFetch');
+      expect(html).not.toContain('/api/auth/');
+    } finally {
+      await new Promise<void>((r) => mockUp.close(() => r()));
+    }
 
     // POST /api/auth/logout 正常退出
     const tempCookie = sessionCookieFor(userId);
