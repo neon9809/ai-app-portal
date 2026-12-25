@@ -34,19 +34,20 @@
 pnpm install
 pnpm dev          # server: http://localhost:8080 · web: http://localhost:5173
 pnpm test          # 单元/集成测试（服务端 20 个文件 203 用例）
-pnpm test:e2e     # Playwright 端到端（自动起真实服务 + mock 上游）
-pnpm typecheck    # 全部类型检查
+pnpm test:e2e      # Playwright 端到端（7 条用例，覆盖 M1 主链路与 v0.3 MCP/回滚/热备，支持连续重入）
+pnpm typecheck     # 全部类型检查
 ```
 
-要求 Node ≥ 22。
+要求 Node ≥ 22（已在 Node 22 / 24 验证；CI 与原生/Docker 发行包固定 Node 22）。
 
 ## 发布（CI）
 
-push 到 `main` 或打 `v*` tag 时，GitHub Actions 自动：
-1. 构建多架构镜像（amd64/arm64）并发布到 **ghcr.io/neon9809/ai-app-portal**（main → `latest`，tag → 版本号）
-2. 真实容器冒烟（`/api/health`）；原生 **FPK**（x86/arm 双包，载荷为自包含包、统一网关入口，不依赖镜像拉取）按架构矩阵并行构建 → 附着到 GitHub Release
+- push 到 `beta` 时，GitHub Actions 自动跑 `test` 门禁（`typecheck` + 全量单测），不触发重型构建；如需构建 `:beta` 镜像与双架构 FPK 预览包，可通过 `workflow_dispatch` 手动触发（不会覆盖 `:latest`）。
+- push 到 `main` 或打 `v*` tag 时，GitHub Actions 自动：
+  1. 构建多架构镜像（amd64/arm64）并发布到 **ghcr.io/neon9809/ai-app-portal**（main → `latest`，tag → 版本号）
+  2. 真实容器冒烟（`/api/health`）；原生 **FPK**（x86/arm 双包，载荷为自包含包、统一网关入口，不依赖镜像拉取）按架构矩阵并行构建 → 附着到 GitHub Release
 
-发布只走 ghcr.io（Docker Hub 不使用）。tag 版本必须与根 `package.json.version` 一致。
+发布只走 ghcr.io（Docker Hub 不使用）。tag 版本必须与根 `package.json.version`（当前 `0.3.1`）一致。安全漏洞披露见 [SECURITY.md](SECURITY.md)。
 
 ## 核心能力（当前实现）
 

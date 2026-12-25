@@ -26,13 +26,13 @@ pnpm install
 pnpm dev                        # server:8080（tsx watch）+ web:5173（Vite，代理 /api 与 /app）
 pnpm build                      # shared → server → web（生产产物 apps/web/dist）
 pnpm test                       # 服务端测试（vitest，20 个文件 203 用例）
-pnpm test:e2e                   # Playwright 端到端（自动拉起真实服务 + mock 上游）
+pnpm test:e2e                   # Playwright 端到端（7 条用例：M1 主链路 + v0.3 MCP/回滚/热备，支持连续重入）
 pnpm typecheck                  # 全仓类型检查
 pnpm db:generate                # drizzle-kit 生成迁移（schema 变更后必跑）
 pnpm --filter @aap/server backup # SQLite VACUUM INTO 在线一致性热备（可配 cron）
 ```
 
-要求 Node ≥ 22。测试相互隔离：`setupTestDb()` 建临时目录与独立 `dataDir`/`master.key` 跑迁移，vitest forks 池隔离模块图。
+要求 Node ≥ 22（已在 Node 22 / 24 验证；CI 与原生/Docker 发行包固定 Node 22）。测试相互隔离：`setupTestDb()` 建临时目录与独立 `dataDir`/`master.key` 跑迁移，vitest forks 池隔离模块图。
 
 ## 3. 配置体系（两层）
 
@@ -104,14 +104,14 @@ client = OpenAI(base_url="http://<host>:8080/v1", api_key="aapk_…")
 - **额度充值**：`GET /api/user/billing` 下发实时 `topupQuote: { tokensPerFen, minFen }`，`POST /api/user/topup` 支持 `expectedTokensPerFen` 校验（单价变更返回 `409 QUOTE_CHANGED`），下单锁死 `topup_orders.tokens`；`SHOW_TOPUP_PANEL` 可对用户隐藏充值面板。
 - **卡券码**：批量生成额度码/订阅码（`AAP-XXXX-XXXX-XXXX`），原子兑换防双花，可作废/设有效期；兑换走 `grantTokens`（三触发失效缓存）。
 - **运营面板**：30 天收入/成本/毛利、余额与消耗排行、应用热度、订单确认与调额。
-- **SQLite 在线一致性热备（v0.3，`lib/backup.ts`）**：利用 SQLite 原生 `VACUUM INTO` 对主库 `app.db` 及全部子应用持久化库 `data/appdata/<appId>/app.sqlite` 在线一致性快照，连同 `storage/` 与 `backup-manifest.json`（默认不含 `master.key`，可显式勾选）打包为 `data/backups/aap-backup-<ts>.zip`。提供管理后台「数据备份」面板与 `pnpm --filter @aap/server backup` CLI 双入口。
+- **SQLite 在线一致性热备（v0.3，`lib/backup.ts`）**：利用 SQLite 原生 `VACUUM INTO` 对主库 `app.db` 及全部子应用持久化库 `data/appdata/<appId>/app.sqlite` 在线一致性快照，连同 `storage/` 与 `backup-manifest.json`（默认不含 `master.key`，可显式勾选）打包为 `data/backups/aap-backup-<ts>.zip`（目录收紧 `0700`、归档文件收紧 `0600`、下载写入 `admin.backup.downloaded` 审计日志；自动保留份数由 `BACKUP_KEEP_COUNT` 控制，默认 7，可在管理后台「应用管理 → 应用网关设置 → 热备保留份数」调整）。提供管理后台「数据备份」面板与 `pnpm --filter @aap/server backup` CLI 双入口。
 
 ## 8. 分发（deploy/）
 
 - Docker：`deploy/docker/Dockerfile`（两阶段，运行阶段含 `bubblewrap util-linux`、web 构建与 v0.3 文档资产），`docker-compose.yml`；`DATA_DIR=/data` 卷。
 - FPK（**原生形态 · 统一网关 + 端口双入口**，v0.3 升级）：`deploy/fpk/build-fpk.sh <版本> <x86|arm|all>`——载荷 = `deploy/native` 自包含包，`manifest`（`os_min_version=1.2.1200`）/`config`/`cmd`/`wizard`/双尺寸图标按官方 fnpack 必检清单组装；桌面图标采用飞牛**统一网关同源 `iframe`**（`gatewayPrefix=/app/ai-app-portal` + `gatewaySocket=app.sock`，权限 `0666`，与飞牛桌面同源，天然兼容 `X-Frame-Options: SAMEORIGIN` / `frame-ancestors 'self'`，Cookie 隔离在 `/app/ai-app-portal`，服务端在 SPA `index.html` 运行时注入 `window.__AAP_BASE__` 并自动 302 补齐裸入口尾斜杠）；同时保留向导可配的独立 TCP 端口（`wizard_port` 默认 8080，绑 0.0.0.0）供局域网同事、MCP 编码 Agent 与 ACME HTTPS 直连，同一份前端 dist 运行时按请求自动适配双入口。全部业务鉴权走门户自有账号体系，不消费 `X-Trim-*` 身份头。详见 `deploy/fpk/README.md`。
 - 原生（无 Docker）：`deploy/native/build-native.sh linux/arm64|linux/amd64` —— 在 node:22-bookworm（glibc）容器内构建，产出自包含包（自带 Node 22 二进制与按目标 C 库编译的 better-sqlite3，勿与 alpine/musl 产物混用），唯一外部依赖是系统 `python3`；运行方式与安全红线见包内 `README-NATIVE.md`。
-- CI：`.github/workflows/docker-publish.yml` —— push main / tag `v*`：多架构镜像 → ghcr.io（tag 冒烟 `/api/health`）；原生 FPK 与镜像发布解耦，按 amd64/arm64 矩阵构建自包含包 → 打包 x86/arm 双 FPK 附 Release；tag 必须与根 `package.json.version` 一致。
+- CI：`.github/workflows/docker-publish.yml` —— push `beta` 自动跑 `test` 门禁（不触发重型构建）；push `main` / tag `v*` / 手动 `workflow_dispatch` 触发多架构镜像 → ghcr.io（tag 冒烟 `/api/health`）与双架构原生 FPK 构建（tag 附着 Release）；tag 必须与根 `package.json.version`（`0.3.1`）一致。
 - 测试机快速部署：`./deploy/fast-deploy.sh`（本地构建产物 + rsync + **docker cp** 灌入容器重启，零服务器下载）；仅依赖变更（lockfile）才需服务器 `compose build`。
 
 ## 9. 约束、沙箱与内置 MCP Server

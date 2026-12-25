@@ -2,7 +2,7 @@ name: Docker Publish + FPK Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -49,6 +49,7 @@ jobs:
           pnpm -r test
 
   build_and_push_image:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -127,6 +128,7 @@ jobs:
   build_fpk:
     # 原生 FPK（载荷 = deploy/native 自包含包），与镜像发布解耦：
     # 包内自带 glibc Node 22 与目标架构 better-sqlite3，安装不依赖任何镜像拉取。
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: test
     timeout-minutes: 60
     runs-on: ubuntu-latest
