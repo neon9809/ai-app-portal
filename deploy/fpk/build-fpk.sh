@@ -2,19 +2,18 @@
 # ============================================================
 # build-fpk.sh — 组装 ai-app-portal 的飞牛 FPK 包（原生形态）
 #
-# 形态（app-develop-internal.skill §8，2026-09 定稿）：
+# 形态（app-develop-internal.skill §8，v0.3 定稿）：
 #   - 原生 FPK：载荷 = deploy/native 自包含包（自带 glibc Node 22 + 按目标
 #     C 库编译的 better-sqlite3），运行时依赖声明 install_dep_apps=python312
-#   - 入口 = 本服务自主监听端口（wizard_port，默认 8080，0.0.0.0）：
-#     内网直连，外网走门户自带 HTTPS/ACME 或用户自有反代；业务鉴权全部
-#     走门户自有账号体系。桌面图标 = type=url 快捷方式，不经飞牛统一网关
-#     （GATEWAY_PREFIX/SOCKET_PATH 服务端能力保留休眠，默认不启用）
-#   - 前端用包内根路径构建（与 Docker/端口形态同一套 dist，无前缀差异）
-#   - Docker 形态不再出 FPK（deploy/docker 继续服务非飞牛用户）
+#   - 双入口并存：飞牛桌面图标经统一网关（/app/ai-app-portal + app.sock）同源
+#     iframe 打开，同时保留向导可配的独立 TCP 端口（wizard_port，默认 8080）
+#   - 签名：提供 FPK_KEY + FPK_CERT（开发者私钥/证书 PEM 文件路径）且未设
+#     FPK_NOSIGN=1 时，调用官方 fnpack 产出已签名 .fpk（含 META-INF 签名）；
+#     否则降级产未签名包（本地调试）。
 #
 # 包源：fpk-root/（manifest 内 __VERSION__/__PLATFORM__ 占位符）
 # 用法：./build-fpk.sh <版本号> <x86|arm|all> [原生包tar.gz路径]
-#   例：./build-fpk.sh 0.1.0 all
+#   例：FPK_KEY=./developer.key FPK_CERT=./developer.crt ./build-fpk.sh 0.3.1 all
 # 前置：deploy/native/dist 下有对应版本与架构的原生包（缺省自动查找）。
 # ============================================================
 set -euo pipefail
@@ -30,6 +29,8 @@ REPO="$(cd "$ROOT/../.." && pwd)"
 case "$PLATFORMS" in x86|arm|all) ;; *) echo "✗ 平台参数必须是 x86|arm|all" >&2; exit 1;; esac
 [ -d "$ROOT/fpk-root" ] || { echo "✗ 缺少包源目录 $ROOT/fpk-root" >&2; exit 1; }
 mkdir -p "$OUT"
+TMP_DIRS=()
+trap 'if [ "${#TMP_DIRS[@]}" -gt 0 ]; then rm -rf -- "${TMP_DIRS[@]}"; fi' EXIT
 
 build_one() {
   local platform="$1"   # fnOS platform 值：x86 | arm
@@ -50,12 +51,16 @@ build_one() {
     exit 1
   fi
 
-  local stage
-  stage="$(mktemp -d)/ai-app-portal"
-  mkdir -p "$stage"
+  local tmp_root stage pack_out
+  tmp_root="$(mktemp -d)"
+  TMP_DIRS+=("$tmp_root")
+  stage="$tmp_root/ai-app-portal"
+  pack_out="$tmp_root/out"
+  mkdir -p "$stage" "$pack_out"
 
   # ② 模板 + 占位符（manifest 版本 / 平台）
   cp -R "$ROOT/fpk-root/." "$stage/"
+  [ -f "$REPO/LICENSE" ] && cp "$REPO/LICENSE" "$stage/LICENSE"
   mkdir -p "$stage/wizard"   # git 不跟踪空目录，fnpack 必检项，打包时补齐
   grep -rl "__VERSION__\|__PLATFORM__" "$stage" | while read -r f; do
     sed -i.bak -e "s|__VERSION__|${VERSION}|g" -e "s|__PLATFORM__|${platform}|g" "$f" && rm -f "$f.bak"
@@ -72,9 +77,9 @@ build_one() {
      "$REPO/ai-app-portal-docs/app-develop-internal.skill.md" \
      "$stage/app/server/assets/"
 
-  # ④ 剔除编译进 dist 的测试文件（不随包分发）；前端直接用包内根路径构建
-  #    （build-native 产物即 Docker/端口同款 dist，与图标端口入口语义一致）
+  # ④ 剔除编译进 dist 的测试文件与缓存（不随包分发）
   rm -rf "$stage/app/server/dist/__tests__"
+  find "$stage" \( -name '.DS_Store' -o -name 'Thumbs.db' -o -name '._*' -o -name '*.bak' \) -delete 2>/dev/null || true
 
   # ⑤ 图标（包根 ICON.PNG/ICON_256.PNG + 入口 images/icon_{0}.png）
   cp "$ROOT/icon_64.png" "$stage/ICON.PNG"
@@ -84,15 +89,45 @@ build_one() {
   cp "$ROOT/icon_256.png" "$stage/app/ui/images/icon_256.png"
   chmod 755 "$stage/cmd/"* "$stage/app/server/start.sh" "$stage/app/server/bin/node"
 
-  # ⑥ 打包（官方 .fpk 格式 = tar.gz；格式依据官方 fnpack 1.2.3 产物逆向 +
-  #    fnos-dashboard/fpk-sandbox 已验证实现，此前用 zip 被真机判「无效」）：
-  #    a) 内层 app.tgz = gzip(tar(app/** ++ config/** 副本))
-  #    b) manifest 按 key 宽度对齐「 = 」并追加 checksum = md5(app.tgz)（安装器完整性校验）
-  #    c) 外层 tar.gz：app.tgz 置首 + 其余条目平铺
+  # ⑥ 打包：
+  #    - 当提供 FPK_KEY + FPK_CERT 且未指定 FPK_NOSIGN=1 时，调用官方 fnpack 产出已签名 .fpk
+  #      （内含 META-INF/developer.crt、signature.json、checksums.json）
+  #    - 未提供签名凭据时：优先 fnpack --nosign，无 fnpack 时回退兼容 tar.gz 打包（本地调试）
   local out="$OUT/ai-app-portal_${VERSION}_${platform}.fpk"
   rm -f "$out"
-  # COPYFILE_DISABLE + --no-xattrs：禁止 macOS tar 把扩展属性打成 ._*/PaxHeader 条目
   export COPYFILE_DISABLE=1
+
+  if [ "${FPK_NOSIGN:-0}" != "1" ] && [ -n "${FPK_KEY:-}" ] && [ -n "${FPK_CERT:-}" ]; then
+    if ! command -v fnpack >/dev/null 2>&1; then
+      echo "✗ 已提供 FPK_KEY/FPK_CERT 要求签名，但未在 PATH 中找到 fnpack" >&2
+      exit 1
+    fi
+    ( cd "$pack_out" && fnpack build --key "$FPK_KEY" --cert "$FPK_CERT" -d "$stage" )
+    local fpk_raw
+    fpk_raw="$(find "$pack_out" -maxdepth 2 -name '*.fpk' | head -n 1)"
+    if [ -z "$fpk_raw" ] || [ ! -f "$fpk_raw" ]; then
+      echo "✗ fnpack build 未产出 .fpk 文件" >&2
+      exit 1
+    fi
+    mv "$fpk_raw" "$out"
+    echo "✓ 产出（已签名，fnpack）: ${out}（platform=${platform}，载荷 ${tarball##*/}）"
+    return 0
+  fi
+
+  if command -v fnpack >/dev/null 2>&1; then
+    ( cd "$pack_out" && fnpack build --nosign -d "$stage" )
+    local fpk_raw
+    fpk_raw="$(find "$pack_out" -maxdepth 2 -name '*.fpk' | head -n 1)"
+    if [ -z "$fpk_raw" ] || [ ! -f "$fpk_raw" ]; then
+      echo "✗ fnpack build --nosign 未产出 .fpk 文件" >&2
+      exit 1
+    fi
+    mv "$fpk_raw" "$out"
+    echo "✓ 产出（未签名，fnpack）: ${out}（platform=${platform}，载荷 ${tarball##*/}）"
+    return 0
+  fi
+
+  # 兜底（无 fnpack 本地环境）：手动组装对齐官方格式的未签名 .fpk
   ( cd "$stage/app" && tar --no-xattrs -czf "$stage/app.tgz" \
       --exclude='.DS_Store' --exclude='Thumbs.db' --exclude='__MACOSX' --exclude='._*' --exclude='*.bak' \
       server ui -C "$stage" config )
@@ -104,9 +139,10 @@ build_one() {
       "$stage/manifest" > "$stage/manifest.packed"
   printf '%-*s = %s\n' "$width" "checksum" "$md5" >> "$stage/manifest.packed"
   mv "$stage/manifest.packed" "$stage/manifest"
-  ( cd "$stage" && tar --no-xattrs -czf "$out" \
-      --exclude='.DS_Store' --exclude='._*' app.tgz cmd config ICON.PNG ICON_256.PNG manifest wizard )
-  echo "✓ 产出: ${out}（platform=${platform}，载荷 ${tarball##*/}，checksum=${md5}）"
+  local extras=(app.tgz cmd config ICON.PNG ICON_256.PNG manifest wizard)
+  [ -f "$stage/LICENSE" ] && extras+=(LICENSE)
+  ( cd "$stage" && tar --no-xattrs -czf "$out" --exclude='.DS_Store' --exclude='._*' "${extras[@]}" )
+  echo "✓ 产出（未签名，tar 兜底）: ${out}（platform=${platform}，载荷 ${tarball##*/}，checksum=${md5}）"
 }
 
 for p in $([ "$PLATFORMS" = all ] && echo "x86 arm" || echo "$PLATFORMS"); do
@@ -114,4 +150,4 @@ for p in $([ "$PLATFORMS" = all ] && echo "x86 arm" || echo "$PLATFORMS"); do
   build_one "$p"
 done
 
-echo "⚠ 真机验证清单：安装（.fpk=tar.gz+内层app.tgz，格式已对齐官方 fnpack）→ 飞牛桌面图标经统一网关 /app/ai-app-portal（app.sock）同源内嵌打开 → 局域网亦可直连 http://NAS:wizard_port → 启停/状态（停止后回收 app.sock）→ 初始管理员密码在数据目录 app.log（TRIM_PKGVAR）"
+echo "⚠ 真机验证清单：安装 → 飞牛桌面图标经统一网关 /app/ai-app-portal（app.sock）同源内嵌打开 → 局域网亦可直连 http://NAS:wizard_port → 启停/状态（停止后回收 app.sock）→ 初始管理员密码在数据目录 app.log（TRIM_PKGVAR）"

@@ -53,13 +53,17 @@ ai-app-portal/
 ./deploy/native/build-native.sh linux/arm64    # 例
 
 # 打包：版本 + 平台（x86|arm|all）
-./deploy/fpk/build-fpk.sh 0.1.0 all
-# → dist/ai-app-portal_0.1.0_x86.fpk / _arm.fpk
+# 带开发者证书签名（需已安装官方 fnpack）：
+FPK_KEY=./developer.key FPK_CERT=./developer.crt ./deploy/fpk/build-fpk.sh 0.3.1 all
+
+# 或无证书本地调试（未签名）：
+./deploy/fpk/build-fpk.sh 0.3.1 all
+# → dist/ai-app-portal_0.3.1_x86.fpk / _arm.fpk
 ```
 
-**.fpk 真实格式**（对齐官方 fnpack 1.2.3 + `fnos-dashboard/fpk-sandbox`）：
-外层 tar.gz（`app.tgz` 置首 + `cmd`/`config`/`ICON.PNG`/`ICON_256.PNG`/`manifest`/`wizard`），
-内层 `app.tgz` = `app/**` + `config/**` 副本，`manifest` 自动追加 `checksum = md5(app.tgz)`。
+**CI 自动签名**：在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 配置 `FPK_SIGNING_KEY`（开发者私钥 PEM 原文）与 `FPK_SIGNING_CERT`（开发者证书 PEM 原文）后，`.github/workflows/docker-publish.yml` 会自动下载官方 `fnpack`（V1.3.4，含 SHA-256 校验）完成签名，并对 `META-INF/developer.crt`、`signature.json` 与全量文件 `checksums.json` 执行完整性校验；`main` 与 `v*` tag 正式发版强制要求已签名。
+
+**.fpk 真实格式**：官方 `fnpack` 构建产出带 `META-INF/` 签名结构的 tar.gz；无 `fnpack` 时脚本自动回退兼容未签名 tar.gz（`app.tgz` 置首 + `manifest` 追加 `checksum = md5(app.tgz)`）。
 
 ## 对照官方文档与实战项目的取舍记录
 

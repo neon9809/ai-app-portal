@@ -166,15 +166,72 @@ jobs:
             exit 1
           fi
 
-      - name: 打包 FPK（原生形态，统一网关入口）
+      - name: 下载 fnpack（V1.3.4）
         run: |
           set -e
+          curl -fsSL -o /tmp/fnpack https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64
+          echo 'f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269  /tmp/fnpack' | sha256sum -c -
+          chmod +x /tmp/fnpack
+          /tmp/fnpack --help | head -3
+
+      - name: 打包 FPK（原生形态，统一网关入口，支持开发者签名）
+        env:
+          FPK_SIGNING_KEY: ${{ secrets.FPK_SIGNING_KEY }}
+          FPK_SIGNING_CERT: ${{ secrets.FPK_SIGNING_CERT }}
+        run: |
+          set -euo pipefail
+          export PATH="/tmp:$PATH"
           VER="$(node -p "require('./package.json').version")"
+          KEY_FILE=""; CRT_FILE=""
+          trap 'rm -f -- "$KEY_FILE" "$CRT_FILE"' EXIT
+          SIGNED=0
+          if [ -n "$FPK_SIGNING_KEY" ] && [ -n "$FPK_SIGNING_CERT" ]; then
+            KEY_FILE="$(mktemp)"; CRT_FILE="$(mktemp)"
+            chmod 600 "$KEY_FILE" "$CRT_FILE"
+            printf '%s' "$FPK_SIGNING_KEY" > "$KEY_FILE"
+            printf '%s' "$FPK_SIGNING_CERT" > "$CRT_FILE"
+            export FPK_KEY="$KEY_FILE" FPK_CERT="$CRT_FILE"
+            SIGNED=1
+          elif [[ "$GITHUB_REF" == refs/tags/v* || "$GITHUB_REF" == refs/heads/main ]]; then
+            echo "::error::正式发布（main / v* tag）必须配置 secrets.FPK_SIGNING_KEY 和 secrets.FPK_SIGNING_CERT"
+            exit 1
+          else
+            echo "::warning::未配置 secrets.FPK_SIGNING_KEY / FPK_SIGNING_CERT，产出未签名包（仅调试）"
+            export FPK_NOSIGN=1
+          fi
           bash deploy/fpk/build-fpk.sh "$VER" ${{ matrix.platform }}
           mkdir -p dist
-          cp "deploy/fpk/dist/ai-app-portal_${VER}_${{ matrix.platform }}.fpk" dist/
+          FPK_FILE="dist/ai-app-portal_${VER}_${{ matrix.platform }}.fpk"
+          cp "deploy/fpk/dist/ai-app-portal_${VER}_${{ matrix.platform }}.fpk" "$FPK_FILE"
+          SIGNED="$SIGNED" FPK_FILE="$FPK_FILE" EXPECTED_PLATFORM="${{ matrix.platform }}" python3 - <<'PY'
+          import base64, hashlib, json, os, re, subprocess, tarfile
+          fpk = os.environ["FPK_FILE"]
+          signed = os.environ["SIGNED"] == "1"
+          want_platform = os.environ["EXPECTED_PLATFORM"]
+          with tarfile.open(fpk) as outer:
+              names = set(outer.getnames())
+              for req in ("manifest", "app.tgz", "cmd/main", "config/privilege", "config/resource", "ICON.PNG", "ICON_256.PNG"):
+                  assert req in names, f"缺少必选成员: {req}"
+              mf = outer.extractfile("manifest").read().decode()
+              assert re.search(rf"(?m)^platform\s*=\s*{re.escape(want_platform)}\b", mf), f"platform 不符: {mf[:200]}"
+              if signed:
+                  cert = outer.extractfile("META-INF/developer.crt").read()
+                  sig = json.load(outer.extractfile("META-INF/signature.json"))
+                  assert sig["algorithm"] == "RSA-SHA256" and base64.b64decode(sig["signature"], validate=True)
+                  der = subprocess.check_output(["openssl", "x509", "-outform", "DER"], input=cert)
+                  assert hashlib.sha256(der).hexdigest() == sig["certificate_sha256"], "证书指纹不一致"
+                  cs = json.load(outer.extractfile("META-INF/checksums.json"))
+                  assert cs["hash"] == "sha256"
+                  payload_paths = {m.name for m in outer if m.isfile() and not m.name.startswith("META-INF/")}
+                  assert payload_paths == {e["path"] for e in cs["files"]}, "checksums.json 文件集合不完整"
+                  for e in cs["files"]:
+                      assert hashlib.sha256(outer.extractfile(e["path"]).read()).hexdigest() == e["sha256"], e["path"]
+                  print("PASS: FPK 开发者签名 + 证书指纹 + 全量文件 SHA-256 校验通过:", fpk)
+              else:
+                  print("PASS: FPK 结构校验通过（未签名）:", fpk)
+          PY
           (cd dist && sha256sum "ai-app-portal_${VER}_${{ matrix.platform }}.fpk" > "SHA256SUMS_${{ matrix.platform }}.txt")
-          ls -l dist/
+          ls -lh dist/
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
