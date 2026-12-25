@@ -32,5 +32,18 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('antd') || id.includes('rc-') || id.includes('@ant-design/')) return 'vendor-antd';
+          if (id.includes('react-dom') || id.includes('react-router') || id.includes('@tanstack/react-query')) {
+            return 'vendor-react';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

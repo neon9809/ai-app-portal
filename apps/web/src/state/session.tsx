@@ -51,10 +51,16 @@ export function useLoggingOut(): boolean {
   return v;
 }
 
+/** 本标签页唯一标识（模块级单例：即使克隆标签页也互不冲突，防止 BroadcastChannel 同页自收） */
+const TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
 export function broadcastAuthEvent(type: 'logout' | 'user-changed'): void {
   try {
     const ch = new BroadcastChannel('aap-auth');
-    ch.postMessage({ type });
+    ch.postMessage({ type, sender: TAB_ID });
     ch.close();
   } catch {
     /* 浏览器不支持 BroadcastChannel 时静默降级 */
@@ -69,15 +75,18 @@ export function useAuthBroadcastSync(): void {
     let ch: BroadcastChannel | null = null;
     try {
       ch = new BroadcastChannel('aap-auth');
-      ch.onmessage = (ev: MessageEvent<{ type?: string }>) => {
+      ch.onmessage = (ev: MessageEvent<{ type?: string; sender?: string }>) => {
+        // 忽略本标签页自己发出的广播（BroadcastChannel 规范会向同页其他实例投递）
+        if (ev.data?.sender === TAB_ID) return;
         const type = ev.data?.type;
         if (type === 'logout') {
-          qc.clear();
+          void qc.cancelQueries();
+          qc.removeQueries({ type: 'inactive' });
           qc.setQueryData<SessionResult>(['me'], { status: 'unauthenticated', me: null });
+          void qc.resetQueries({ predicate: (q) => q.queryKey[0] !== 'me' && q.queryKey[0] !== 'bootstrap' });
         } else if (type === 'user-changed') {
-          qc.clear();
-          void qc.invalidateQueries({ queryKey: ['me'] });
-          void qc.invalidateQueries({ queryKey: ['apps'] });
+          qc.removeQueries({ type: 'inactive' });
+          void qc.resetQueries({ predicate: (q) => q.queryKey[0] !== 'bootstrap' });
         }
       };
     } catch {
@@ -147,6 +156,7 @@ export function usePostAuthRedirect(): (
     const safeNext = sanitizeNextPath(rawNext);
     const nextSuffix = safeNext ? `?next=${encodeURIComponent(safeNext)}` : '';
 
+    qc.removeQueries({ type: 'inactive' });
     void qc.invalidateQueries({ queryKey: ['me'] });
     void qc.invalidateQueries({ queryKey: ['apps'] });
     broadcastAuthEvent('user-changed');
@@ -184,8 +194,10 @@ export function useLogout(): () => Promise<void> {
       return;
     }
     broadcastAuthEvent('logout');
-    qc.clear();
+    await qc.cancelQueries();
+    qc.removeQueries({ type: 'inactive' });
     qc.setQueryData<SessionResult>(['me'], { status: 'unauthenticated', me: null });
+    void qc.resetQueries({ predicate: (q) => q.queryKey[0] !== 'me' && q.queryKey[0] !== 'bootstrap' });
     setLoggingOut(false);
     message.success('已退出登录');
     navigate('/', { replace: true });
