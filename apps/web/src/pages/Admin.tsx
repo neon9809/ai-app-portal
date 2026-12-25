@@ -164,15 +164,9 @@ function SettingsForm({
     all.filter((s) => s.group === g),
   ]);
 
-  async function save(): Promise<void> {
+  async function commitSave(payload: Record<string, string>): Promise<void> {
     setSaving(true);
     try {
-      const values = form.getFieldsValue() as Record<string, string | boolean>;
-      const payload: Record<string, string> = {};
-      for (const [k, v] of Object.entries(values)) {
-        if (v === undefined || v === null) continue;
-        payload[k] = typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v);
-      }
       await api('/api/admin/settings', { method: 'PUT', json: payload });
       message.success('已保存并即时生效');
       void qc.invalidateQueries({ queryKey: ['admin-settings'] });
@@ -182,6 +176,34 @@ function SettingsForm({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function save(): Promise<void> {
+    const values = form.getFieldsValue() as Record<string, string | boolean>;
+    const payload: Record<string, string> = {};
+    for (const [k, v] of Object.entries(values)) {
+      if (v === undefined || v === null) continue;
+      payload[k] = typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v);
+    }
+    const prevAutoTrust = settingsQ.data?.settings.find((s) => s.key === 'AUTO_TRUST_ENABLED')?.value === 'true';
+    if (!prevAutoTrust && payload.AUTO_TRUST_ENABLED === 'true') {
+      const adminDays = payload.AUTO_TRUST_ADMIN_MAX_DAYS || settingsQ.data?.settings.find((s) => s.key === 'AUTO_TRUST_ADMIN_MAX_DAYS')?.value || '1';
+      Modal.confirm({
+        title: '确认开启「无感渐进式浏览器自动信任」？',
+        okText: '确认开启并保存',
+        cancelText: '取消',
+        content: (
+          <Space direction="vertical" size="small" style={{ marginTop: 8 }}>
+            <div>开启后，常用浏览器在会话到期后可免密、免 MFA 自动恢复登录态（普通用户最高 30 天，管理员封顶 {adminDays} 天）。</div>
+            <div>高危操作（改密、MFA 变更、签发 Agent 发布令牌）仍强制现场步升验证；点击「退出登录」将立即连根吊销信任记录。</div>
+            <div>请确认单位内网办公设备安全边界符合要求后再开启。</div>
+          </Space>
+        ),
+        onOk: () => commitSave(payload),
+      });
+      return;
+    }
+    await commitSave(payload);
   }
 
   function renderItem(s: SettingRow): ReactNode {
@@ -543,11 +565,11 @@ function AppsTab(): ReactNode {
     if (visMode !== 'restricted') return null;
     return (
       <>
-        <Form.Item name="allowedGroupIds" label="可见分组" extra="命中任一分组的用户可见（分组即订阅等级）">
-          <Select mode="multiple" placeholder="选择分组（可留空）" options={groupOptions} />
+        <Form.Item name="allowedGroupIds" label="可见分组" extra="命中任一分组的用户可见（指定可见模式下分组与账号至少配置一项）">
+          <Select mode="multiple" placeholder="选择分组（与下方账号至少选一项）" options={groupOptions} />
         </Form.Item>
         <Form.Item name="allowedUserIds" label="可见账号" extra="与分组任一命中即可见">
-          <Select mode="multiple" placeholder="选择账号（可留空）" options={userOptions} />
+          <Select mode="multiple" placeholder="选择账号（与上方分组至少选一项）" options={userOptions} />
         </Form.Item>
       </>
     );
@@ -650,15 +672,26 @@ function AppsTab(): ReactNode {
   }
 
   const KIND_LABEL: Record<string, string> = { upstream: '反代', html: 'HTML', package: '包' };
+  const emptyRestrictedApps = (appsQ.data?.apps ?? []).filter(
+    (a) => a.visibility === 'restricted' && a.allowGroupIds.length === 0 && a.allowUserIds.length === 0,
+  );
 
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      {emptyRestrictedApps.length > 0 ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={`有 ${emptyRestrictedApps.length} 个「指定可见」应用未配置任何授权分组或账号`}
+          description={`涉及应用：${emptyRestrictedApps.map((a) => `${a.name}（${a.id}）`).join('、')}。当前版本已启用严格访问拦截（fail-closed），除归属者与管理员外普通用户将无法访问；请编辑这些应用补充授权范围或改为「需登录（全部用户）」。`}
+        />
+      ) : null}
       <Card
         title="应用列表"
         extra={
           <Space size="small">
             <Button type="primary" onClick={() => { form.resetFields(); setVisMode('login'); setPkgFile(null); setPkgPreview(null); setEditing(null); setCreating('upstream'); }}>接入上游应用</Button>
-            <Button onClick={() => { form.resetFields(); setVisMode('restricted'); setEditing(null); setCreating('html'); }}>接入 HTML 页</Button>
+            <Button onClick={() => { form.resetFields(); setVisMode('login'); setEditing(null); setCreating('html'); }}>接入 HTML 页</Button>
             <Button onClick={() => { form.resetFields(); setVisMode('private'); setPkgFile(null); setPkgPreview(null); setEditing(null); setCreating('package'); }}>上传 .neon-aap</Button>
           </Space>
         }
@@ -675,10 +708,17 @@ function AppsTab(): ReactNode {
             { title: '上游', dataIndex: 'upstream', ellipsis: true, render: (v: string) => v || '—' },
             {
               title: '可见性',
-              width: 100,
-              render: (_, r) => (
-                <Tag>{r.visibility === 'public' ? '公开' : r.visibility === 'restricted' ? '指定可见' : r.visibility === 'private' ? '仅自己' : '登录'}</Tag>
-              ),
+              width: 170,
+              render: (_, r) => {
+                const emptyAcl =
+                  r.visibility === 'restricted' && r.allowGroupIds.length === 0 && r.allowUserIds.length === 0;
+                return (
+                  <Space size={4} wrap>
+                    <Tag>{r.visibility === 'public' ? '公开' : r.visibility === 'restricted' ? '指定可见' : r.visibility === 'private' ? '仅自己' : '登录'}</Tag>
+                    {emptyAcl ? <Tag color="orange">受众为空</Tag> : null}
+                  </Space>
+                );
+              },
             },
             { title: '健康', width: 90, render: (_, r) => dot(r.healthState) },
             {

@@ -74,6 +74,15 @@ export function listApps(): AppRow[] {
   return getDb().select().from(apps).orderBy(apps.sort, apps.id).all();
 }
 
+/** 找出可见性为 restricted 但未配置任何分组/账号的应用（v0.3 fail-closed 拦截预警） */
+export function findEmptyRestrictedApps(): AppRow[] {
+  return listApps().filter((a) => {
+    if (a.visibility !== 'restricted') return false;
+    const acl = aclOf(a.id);
+    return acl.allowGroupIds.length === 0 && acl.allowUserIds.length === 0;
+  });
+}
+
 export function findApp(id: string): AppRow | null {
   return getDb().select().from(apps).where(eq(apps.id, id)).get() ?? null;
 }

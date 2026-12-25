@@ -18,6 +18,7 @@ import { matchGatewayPrefix } from './lib/gatewayPrefix.js';
 import { ensureInitialAdmin, seedOfficialSigningKey } from './lib/bootstrap.js';
 import { initMasterKey } from './lib/cryptoSecrets.js';
 import { migrateLegacyAppSites } from './lib/appReleases.js';
+import { findEmptyRestrictedApps } from './gateway/registry.js';
 import { seedSettings } from './lib/settings.js';
 import { createApp } from './app.js';
 
@@ -30,6 +31,13 @@ async function main(): Promise<void> {
   initMasterKey();
   seedSettings();
   migrateLegacyAppSites();
+  const emptyRestricted = findEmptyRestrictedApps();
+  if (emptyRestricted.length > 0) {
+    console.warn(
+      `[aap] WARN: 检测到 ${emptyRestricted.length} 个「指定可见(restricted)」应用未配置任何分组/账号（普通用户将被拦截）：` +
+        `${emptyRestricted.map((a) => a.id).join(', ')}。请在管理后台补充授权受众或改为「需登录(login)」。`,
+    );
+  }
   seedOfficialSigningKey(); // G4：AAP_OFFICIAL_SIGN_PUBKEY 提供时内置信任官方签名公钥
   await ensureInitialAdmin(); // F3：users 为空时创建初始管理员（Docker 首启打印密码 + 一次性凭据文件）
   startPurgeLoop();

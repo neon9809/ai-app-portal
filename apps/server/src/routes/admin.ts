@@ -481,6 +481,7 @@ adminRouter.get(
     const filename = String(req.params.filename ?? '');
     const abs = resolveBackupPath(filename);
     if (!fs.existsSync(abs)) throw new HttpError(404, 'BACKUP_NOT_FOUND', '备份文件不存在');
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.backup.downloaded', { filename });
     res.download(abs, filename);
   }),
 );

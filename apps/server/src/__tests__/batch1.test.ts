@@ -11,7 +11,7 @@ import { apps, users } from '../db/schema.js';
 import { createApp } from '../app.js';
 import { config } from '../config/index.js';
 import { _resetMasterKeyForTest, initMasterKey } from '../lib/cryptoSecrets.js';
-import { canAccess, findApp, getAcl, setAcl } from '../gateway/registry.js';
+import { canAccess, findApp, findEmptyRestrictedApps, getAcl, setAcl } from '../gateway/registry.js';
 import { setSetting } from '../lib/settings.js';
 import { confirmOrder } from '../lib/billing.js';
 import { recomputeBalance } from '../lib/llm.js';
@@ -102,6 +102,7 @@ describe('Batch 1: 审核解耦 & 空 restricted 拒绝越权', () => {
     const row = findApp('empty-rest')!;
     expect(canAccess(row, { id: userId, authState: 'full', role: 'user' })).toBe(false);
     expect(canAccess(row, { id: adminId, authState: 'full', role: 'admin' })).toBe(true);
+    expect(findEmptyRestrictedApps().map((a) => a.id)).toContain('empty-rest');
 
     // 创建待审私有应用
     getDb()
@@ -149,6 +150,7 @@ describe('Batch 1: 审核解耦 & 空 restricted 拒绝越权', () => {
     expect(okRes.status).toBe(200);
     expect(findApp('rev-app')!.visibility).toBe('restricted');
     expect(getAcl('rev-app').allowUserIds).toEqual([userId]);
+    expect(findEmptyRestrictedApps().map((a) => a.id)).not.toContain('rev-app');
   });
 });
 

@@ -8,12 +8,13 @@ import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import { setupTestDb, teardownTestDb, sessionCookieFor } from './testkit.js';
 import { getDb } from '../db/index.js';
-import { appReleases, apps, users } from '../db/schema.js';
+import { appReleases, apps, auditLogs, users } from '../db/schema.js';
 import { createApp } from '../app.js';
 import { config } from '../config/index.js';
 import { initMasterKey, _resetMasterKeyForTest } from '../lib/cryptoSecrets.js';
 import { appCurrentCodeDir, appSiteDir } from '../gateway/staticApp.js';
 import { appDataDir, appDbPath, appStorageDir, migrateLegacyAppSites } from '../lib/appReleases.js';
+import { resolveBackupPath } from '../lib/backup.js';
 import { sandboxIsolationStatus } from '../lib/sandbox.js';
 
 let dir: string;
@@ -269,12 +270,22 @@ describe('Batch 3: SQLite VACUUM INTO 在线一致性热备 & 沙箱隔离状态
     const created = (await createRes.json()) as { backup: { filename: string; includeMasterKey: boolean; appsBackedUp: string[] } };
     expect(created.backup.includeMasterKey).toBe(false);
     expect(created.backup.appsBackedUp).toContain('isoapp');
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(resolveBackupPath(created.backup.filename)).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
 
-    // 下载备份 zip 并解压校验 SQLite 完整性
+    // 下载备份 zip 并解压校验 SQLite 完整性与下载审计留痕
     const dlRes = await fetch(`${baseUrl}/api/admin/backups/${encodeURIComponent(created.backup.filename)}`, {
       headers: { cookie: adminCookie },
     });
     expect(dlRes.status).toBe(200);
+    const dlAudits = getDb()
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.action, 'admin.backup.downloaded'))
+      .all();
+    expect(dlAudits.some((r) => (r.detail ?? '').includes(created.backup.filename))).toBe(true);
     const zipBuf = Buffer.from(await dlRes.arrayBuffer());
     const zip = new AdmZip(zipBuf);
     const entryNames = zip.getEntries().map((e) => e.entryName);

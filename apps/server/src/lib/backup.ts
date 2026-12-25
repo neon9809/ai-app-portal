@@ -126,10 +126,15 @@ export function createHotBackup(opts?: { includeMasterKey?: boolean; now?: numbe
   const now = opts?.now ?? Date.now();
   const includeMasterKey = opts?.includeMasterKey === true;
   const dir = backupsDir();
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    /* ignore on non-POSIX filesystems */
+  }
 
   const stageDir = path.join(dir, `.stage-${now}-${randomBytes(4).toString('hex')}`);
-  fs.mkdirSync(stageDir, { recursive: true });
+  fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
 
   try {
     // 1. 主数据库 VACUUM INTO 在线一致性快照
@@ -204,7 +209,7 @@ export function createHotBackup(opts?: { includeMasterKey?: boolean; now?: numbe
       }
     }
 
-    // 5. 打包为 zip
+    // 5. 打包为 zip（显式收紧为 0600，防止同机异用户读取全量库快照）
     const req = createRequire(import.meta.url);
     const AdmZip = req('adm-zip') as new () => {
       addLocalFile: (localPath: string, zipPath?: string) => void;
@@ -220,7 +225,17 @@ export function createHotBackup(opts?: { includeMasterKey?: boolean; now?: numbe
     const finalPath = path.join(dir, filename);
     const tmpZip = path.join(dir, `.tmp-${filename}`);
     zip.writeZip(tmpZip);
+    try {
+      fs.chmodSync(tmpZip, 0o600);
+    } catch {
+      /* ignore */
+    }
     fs.renameSync(tmpZip, finalPath);
+    try {
+      fs.chmodSync(finalPath, 0o600);
+    } catch {
+      /* ignore */
+    }
 
     const st = fs.statSync(finalPath);
     pruneOldBackups();
