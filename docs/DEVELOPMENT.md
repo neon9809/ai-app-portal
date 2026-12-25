@@ -111,7 +111,7 @@ client = OpenAI(base_url="http://<host>:8080/v1", api_key="aapk_…")
 - Docker：`deploy/docker/Dockerfile`（两阶段，运行阶段含 `bubblewrap util-linux`、web 构建与 v0.3 文档资产），`docker-compose.yml`；`DATA_DIR=/data` 卷。
 - FPK（**原生形态 · 统一网关 + 端口双入口**，v0.3 升级）：`deploy/fpk/build-fpk.sh <版本> <x86|arm|all>`——载荷 = `deploy/native` 自包含包，`manifest`（`os_min_version=1.2.1200`）/`config`/`cmd`/`wizard`/双尺寸图标按官方 fnpack 必检清单组装；桌面图标采用飞牛**统一网关同源 `iframe`**（`gatewayPrefix=/app/ai-app-portal` + `gatewaySocket=app.sock`，权限 `0666`，与飞牛桌面同源，天然兼容 `X-Frame-Options: SAMEORIGIN` / `frame-ancestors 'self'`，Cookie 隔离在 `/app/ai-app-portal`，服务端在 SPA `index.html` 运行时注入 `window.__AAP_BASE__` 并自动 302 补齐裸入口尾斜杠）；同时保留向导可配的独立 TCP 端口（`wizard_port` 默认 8080，绑 0.0.0.0）供局域网同事、MCP 编码 Agent 与 ACME HTTPS 直连，同一份前端 dist 运行时按请求自动适配双入口。全部业务鉴权走门户自有账号体系，不消费 `X-Trim-*` 身份头。详见 `deploy/fpk/README.md`。
 - 原生（无 Docker）：`deploy/native/build-native.sh linux/arm64|linux/amd64` —— 在 node:22-bookworm（glibc）容器内构建，产出自包含包（自带 Node 22 二进制与按目标 C 库编译的 better-sqlite3，勿与 alpine/musl 产物混用），唯一外部依赖是系统 `python3`；运行方式与安全红线见包内 `README-NATIVE.md`。
-- CI：`.github/workflows/docker-publish.yml` —— push `beta` 自动跑 `test` 门禁（不触发重型构建）；push `main` / tag `v*` / 手动 `workflow_dispatch` 触发多架构镜像 → ghcr.io（tag 冒烟 `/api/health`）与双架构原生 FPK 构建（tag 附着 Release）；tag 必须与根 `package.json.version`（`0.3.2`）一致。
+- CI：`.github/workflows/docker-publish.yml` —— push `beta` 自动跑 `test` 门禁（不触发重型构建）；push `main` / tag `v*` / 手动 `workflow_dispatch` 触发多架构镜像 → ghcr.io（tag 冒烟 `/api/health`）与双架构原生 FPK 构建（tag 附着 Release）；tag 必须与根 `package.json.version`（`0.3.3`）一致。
 - 测试机快速部署：`./deploy/fast-deploy.sh`（本地构建产物 + rsync + **docker cp** 灌入容器重启，零服务器下载）；仅依赖变更（lockfile）才需服务器 `compose build`。
 
 ## 9. 约束、沙箱与内置 MCP Server

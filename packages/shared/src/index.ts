@@ -114,7 +114,7 @@ export interface AppCard {
 // ---------- 常量 ----------
 
 /** 平台版本（随根 package.json 同步） */
-export const AAP_VERSION = '0.3.2';
+export const AAP_VERSION = '0.3.3';
 
 /** 身份注入头（passUser；移植自参考实现，剥离单位指纹后更名） */
 export const IDENTITY_HEADER = 'x-aap-identity';

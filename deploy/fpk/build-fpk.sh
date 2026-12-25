@@ -13,7 +13,7 @@
 #
 # 包源：fpk-root/（manifest 内 __VERSION__/__PLATFORM__ 占位符）
 # 用法：./build-fpk.sh <版本号> <x86|arm|all> [原生包tar.gz路径]
-#   例：FPK_KEY=./developer.key FPK_CERT=./developer.crt ./build-fpk.sh 0.3.2 all
+#   例：FPK_KEY=./developer.key FPK_CERT=./developer.crt ./build-fpk.sh 0.3.3 all
 # 前置：deploy/native/dist 下有对应版本与架构的原生包（缺省自动查找）。
 # ============================================================
 set -euo pipefail
