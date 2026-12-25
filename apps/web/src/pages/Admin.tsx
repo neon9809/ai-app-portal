@@ -25,6 +25,8 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Row,
+  Col,
   Select,
   Space,
   Steps,
@@ -120,6 +122,10 @@ function dot(state: string): ReactNode {
 
 // ---------- 通用：分组配置表单（③一句话说明 + 默认值标注；⑦保存即生效） ----------
 
+/** 配置项响应式栅格：手机单列、平板两列、宽屏三列，避免一项一行把页面拉得过长 */
+const SETTING_COL = { xs: 24, md: 12, xl: 8 } as const;
+const SETTING_GUTTER: [number, number] = [24, 0];
+
 function SettingsForm({
   groups,
   excludeKeys = [],
@@ -208,15 +214,17 @@ function SettingsForm({
 
   function renderItem(s: SettingRow): ReactNode {
     return (
-      <Form.Item
-        key={s.key}
-        name={s.key}
-        label={s.label}
-        tooltip={s.desc}
-        valuePropName={s.type === 'bool' ? 'checked' : 'value'}
-      >
-        {renderControl(s, form)}
-      </Form.Item>
+      <Col key={s.key} {...SETTING_COL}>
+        <Form.Item
+          name={s.key}
+          label={s.label}
+          tooltip={s.desc}
+          valuePropName={s.type === 'bool' ? 'checked' : 'value'}
+          style={{ marginBottom: 14 }}
+        >
+          {renderControl(s, form)}
+        </Form.Item>
+      </Col>
     );
   }
 
@@ -227,7 +235,7 @@ function SettingsForm({
           items.length > 0 ? (
             <Card key={g} size="small" title={g} extra={<Tag bordered={false} style={{ fontSize: 11 }}>{items.length} 项</Tag>}>
               {banners?.[g]}
-              {items.map(renderItem)}
+              <Row gutter={SETTING_GUTTER}>{items.map(renderItem)}</Row>
             </Card>
           ) : null,
         )}
@@ -252,7 +260,7 @@ const KEY_WIDGET: Record<string, string> = {
 
 function renderControl(s: SettingRow, form?: { setFieldsValue: (v: Record<string, unknown>) => void }, secretReveal = false): ReactNode {
   if (s.key === 'THEME_ID' && s.choiceLabels) {
-    return <Select options={Object.entries(s.choiceLabels).map(([value, label]) => ({ value, label }))} style={{ width: 220 }} />;
+    return <Select options={Object.entries(s.choiceLabels).map(([value, label]) => ({ value, label }))} />;
   }
   if (s.key === 'ACCENT_COLOR') {
     return (
@@ -263,7 +271,7 @@ function renderControl(s: SettingRow, form?: { setFieldsValue: (v: Record<string
           showText
           disabledAlpha
         />
-        <Input placeholder="留空用主题默认" style={{ width: 180 }} disabled />
+        <Input placeholder="留空用主题默认" style={{ flex: 1 }} disabled />
       </Space.Compact>
     );
   }
@@ -301,7 +309,7 @@ function renderControl(s: SettingRow, form?: { setFieldsValue: (v: Record<string
       </Space.Compact>
     );
   }
-  if (s.type === 'int') return <InputNumber style={{ width: 160 }} />;
+  if (s.type === 'int') return <InputNumber style={{ width: '100%' }} />;
   return <Input placeholder={s.defaultsWork ? '（默认值即可）' : ''} />;
 }
 
@@ -1439,27 +1447,33 @@ function MailTab(): ReactNode {
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
       <Card size="small" title="发信通道（验证码用）" extra={<Tag bordered={false} color="blue" style={{ fontSize: 11 }}>Resend 仅需 API Key</Tag>}>
         <Form form={form} layout="vertical">
-          <Form.Item
-            name="MAIL_PROVIDER"
-            label="发信方式"
-            tooltip="Resend API：仅需 API Key 即可发信；SMTP 与 Resend 互斥（配置键 MAIL_PROVIDER）"
-          >
-            <Select
-              options={[
-                { value: 'smtp', label: 'SMTP 服务器' },
-                { value: 'resend', label: 'Resend API' },
-              ]}
-              style={{ width: 220 }}
-            />
-          </Form.Item>
-
-          {visible
-            .filter((s) => s.key !== 'MAIL_PROVIDER')
-            .map((s) => (
-              <Form.Item key={s.key} name={s.key} label={s.label} tooltip={s.desc}>
-                {renderControl(s, form, true)}
+          <Row gutter={SETTING_GUTTER}>
+            <Col {...SETTING_COL}>
+              <Form.Item
+                name="MAIL_PROVIDER"
+                label="发信方式"
+                tooltip="Resend API：仅需 API Key 即可发信；SMTP 与 Resend 互斥（配置键 MAIL_PROVIDER）"
+                style={{ marginBottom: 14 }}
+              >
+                <Select
+                  options={[
+                    { value: 'smtp', label: 'SMTP 服务器' },
+                    { value: 'resend', label: 'Resend API' },
+                  ]}
+                />
               </Form.Item>
-            ))}
+            </Col>
+
+            {visible
+              .filter((s) => s.key !== 'MAIL_PROVIDER')
+              .map((s) => (
+                <Col key={s.key} {...SETTING_COL}>
+                  <Form.Item name={s.key} label={s.label} tooltip={s.desc} style={{ marginBottom: 14 }}>
+                    {renderControl(s, form, true)}
+                  </Form.Item>
+                </Col>
+              ))}
+          </Row>
 
           <Button type="primary" loading={saving} onClick={() => void save()}>
             保存（即时生效）
