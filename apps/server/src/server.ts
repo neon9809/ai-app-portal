@@ -85,31 +85,55 @@ async function main(): Promise<void> {
   tls.init(app, handleUpgrade);
   tls.restore();
   tls.startRenewalLoop();
+  let socketServer: http.Server | null = null;
   const tcpListenOpts: { port: number; host?: string } = { port: config.port };
   if (config.host) tcpListenOpts.host = config.host;
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `[aap] FATAL: 端口 ${config.port} 已被其他进程占用（EADDRINUSE），请在配置中更换服务端口`,
+      );
+    } else {
+      console.error(`[aap] FATAL: HTTP 服务监听失败（端口 ${config.port}）:`, err.message);
+    }
+    if (config.socketPath) fs.rmSync(config.socketPath, { force: true });
+    closeDb();
+    process.exit(1);
+  });
+
   server.listen(tcpListenOpts, () => {
     console.log(`[aap] AI应用门户 listening on http://${config.host ?? '0.0.0.0'}:${config.port}`);
     console.log(`[aap] data dir: ${config.dataDir}`);
-  });
 
-  let socketServer: http.Server | null = null;
-  if (config.socketPath) {
-    fs.rmSync(config.socketPath, { force: true }); // 残留 socket 清理（cmd/main stop 已删，双保险）
-    socketServer = http.createServer(makeRequestHandler(true));
-    socketServer.on('upgrade', makeUpgradeHandler(true));
-    socketServer.listen(config.socketPath, () => {
-      // 放开至 0666 供宿主机异用户运行的 fnOS 统一网关进程连接（与官方文档及 cf-dns-select 一致）；
-      // 本服务完全不消费 X-Trim-* 身份头，所有业务鉴权均走门户自有登录/MFA 体系，本机连接无法冒充。
-      try {
-        fs.chmodSync(config.socketPath!, 0o666);
-      } catch {
-        /* ignore */
-      }
-      console.log(
-        `[aap] gateway socket listening on ${config.socketPath} (prefix ${config.gatewayPrefix ?? '/'})`,
-      );
-    });
-  }
+    // 仅在 TCP 端口绑定成功后才创建 app.sock：这样端口冲突时不会留下半启动状态的 socket，
+    // FPK cmd/main 也能通过 socket 就绪 + 进程存活准确判断启动结果。
+    if (config.socketPath) {
+      fs.rmSync(config.socketPath, { force: true }); // 残留 socket 清理（cmd/main stop 已删，双保险）
+      socketServer = http.createServer(makeRequestHandler(true));
+      socketServer.on('upgrade', makeUpgradeHandler(true));
+      socketServer.on('error', (err: NodeJS.ErrnoException) => {
+        console.error(`[aap] FATAL: 统一网关 Socket 监听失败（${config.socketPath}）:`, err.message);
+        fs.rmSync(config.socketPath!, { force: true });
+        server.close(() => {
+          closeDb();
+          process.exit(1);
+        });
+      });
+      socketServer.listen(config.socketPath, () => {
+        // 放开至 0666 供宿主机异用户运行的 fnOS 统一网关进程连接（与官方文档及 cf-dns-select 一致）；
+        // 本服务完全不消费 X-Trim-* 身份头，所有业务鉴权均走门户自有登录/MFA 体系，本机连接无法冒充。
+        try {
+          fs.chmodSync(config.socketPath!, 0o666);
+        } catch {
+          /* ignore */
+        }
+        console.log(
+          `[aap] gateway socket listening on ${config.socketPath} (prefix ${config.gatewayPrefix ?? '/'})`,
+        );
+      });
+    }
+  });
 
   const shutdown = (signal: string) => {
     console.log(`[aap] received ${signal}, shutting down...`);

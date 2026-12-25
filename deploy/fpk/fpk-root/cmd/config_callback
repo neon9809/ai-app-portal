@@ -8,6 +8,6 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if "$DIR/main" status; then
   "$DIR/main" stop
-  "$DIR/main" start
+  "$DIR/main" start || exit $?
 fi
 exit 0

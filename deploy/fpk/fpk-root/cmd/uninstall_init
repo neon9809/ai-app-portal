@@ -1,3 +1,8 @@
 #!/bin/bash
-# uninstall_init：当前无需额外动作（数据迁移由服务端启动时的 drizzle 迁移完成，可重复执行）。
+# uninstall_init：卸载前把卸载向导的数据处理选择记录到 TRIM_PKGVAR/.uninstall_choice。
+# uninstall_callback 若拿不到向导环境变量（不同 fnOS 版本注入方式可能有差异），
+# 可回退读取此标记文件；callback 读取后立即删除，keep 时也不残留。
+if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "${TRIM_PKGVAR}" ] && [ -n "${wizard_purge_data:-}" ]; then
+  printf '%s' "$wizard_purge_data" > "${TRIM_PKGVAR}/.uninstall_choice" 2>/dev/null || true
+fi
 exit 0

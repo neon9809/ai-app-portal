@@ -1,0 +1,21 @@
+[
+  {
+    "stepTitle": "卸载选项",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "默认卸载会保留您的数据（数据库 app.db、加密主密钥 master.key、已安装子应用与持久化数据、热备归档与日志），重新安装后自动恢复。若不再使用本应用，可选择清除全部数据。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_purge_data",
+        "label": "应用数据处理",
+        "options": [
+          { "label": "保留数据（默认，重装后自动恢复）", "value": "keep" },
+          { "label": "清除全部数据（数据库 / 主密钥 / 子应用 / 备份，不可恢复）", "value": "purge" }
+        ],
+        "initValue": "keep"
+      }
+    ]
+  }
+]

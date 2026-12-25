@@ -1,3 +1,52 @@
 #!/bin/bash
-# uninstall_callback：当前无需额外动作（数据迁移由服务端启动时的 drizzle 迁移完成，可重复执行）。
+# uninstall_callback：卸载后清理 socket/残留，并根据卸载向导决定保留或清除应用数据。
+set -u
+
+VAR_DIR="${TRIM_PKGVAR:-}"
+ETC_DIR="${TRIM_PKGETC:-}"
+SOCK_FILE="${TRIM_APPDEST:-}/app.sock"
+
+# 兜底清理残留 socket 与 PID 文件
+[ -n "${TRIM_APPDEST:-}" ] && rm -f "$SOCK_FILE" 2>/dev/null || true
+if [ -n "$VAR_DIR" ] && [ -f "${VAR_DIR}/app.pid" ]; then
+  pid="$(head -n 1 "${VAR_DIR}/app.pid" 2>/dev/null | tr -d '[:space:]')"
+  if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  fi
+  rm -f "${VAR_DIR}/app.pid" 2>/dev/null || true
+fi
+
+# 删除目录内全部内容（含隐藏文件与子目录），保留目录本身。
+# 注意：不能用 rm -rf "$dir/."（GNU/BSD rm 会拒绝删除 "." / ".."）。
+purge_dir_contents() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
+  local left
+  left="$(find "$d" -mindepth 1 2>/dev/null | head -n 1 || true)"
+  [ -z "$left" ]
+}
+
+# 向导变量缺失时回退读取 uninstall_init 写下的标记文件（读到即删）
+if [ -z "${wizard_purge_data:-}" ] && [ -n "$VAR_DIR" ] && [ -f "${VAR_DIR}/.uninstall_choice" ]; then
+  wizard_purge_data="$(cat "${VAR_DIR}/.uninstall_choice" 2>/dev/null || true)"
+fi
+[ -n "$VAR_DIR" ] && rm -f "${VAR_DIR}/.uninstall_choice" 2>/dev/null || true
+
+PURGE="$(printf '%s' "${wizard_purge_data:-keep}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+if [ "$PURGE" = "purge" ]; then
+  ok=1
+  purge_dir_contents "$VAR_DIR" || ok=0
+  purge_dir_contents "$ETC_DIR" || ok=0
+  if [ "$ok" = "1" ]; then
+    echo "已清除全部应用数据（数据库 / 加密主密钥 / 子应用 / 备份与日志）" \
+      > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
+  else
+    echo "清除应用数据未完成（部分文件残留）：${VAR_DIR} / ${ETC_DIR}" \
+      > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
+  fi
+else
+  echo "已保留应用数据（重装后自动恢复；可在文件管理器中手动清理 @appdata/ai-app-portal 目录）" \
+    > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
+fi
 exit 0
