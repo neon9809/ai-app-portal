@@ -199,6 +199,8 @@ describe('统一网关集成（双入口并存：Unix Socket 统一网关 + TCP 
   });
 
   afterAll(async () => {
+    tcp.closeAllConnections();
+    sock.closeAllConnections();
     await Promise.all([
       new Promise<void>((r) => tcp.close(() => r())),
       new Promise<void>((r) => sock.close(() => r())),
@@ -241,5 +243,56 @@ describe('统一网关集成（双入口并存：Unix Socket 统一网关 + TCP 
     const res = await get({ socketPath, path: `${PREFIX}-evil/api/health` });
     expect(res.status).toBe(404);
     expect(res.body).not.toContain('"ok":true');
+  });
+
+  it('双入口反代上游 HTML 均正确注入悬浮条脚本且 /portal-chrome.js 可达', async () => {
+    const { getDb } = await import('../db/index.js');
+    const { apps } = await import('../db/schema.js');
+    const mockUp = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>Up</title></head><body><main>hi</main></body></html>');
+    });
+    await new Promise<void>((r) => mockUp.listen(0, '127.0.0.1', r));
+    try {
+      const upPort = (mockUp.address() as AddressInfo).port;
+      const now = Date.now();
+      getDb()
+        .insert(apps)
+        .values({
+          id: 'up-gw',
+          name: 'UpstreamGW',
+          visibility: 'public',
+          kind: 'upstream',
+          upstream: `http://127.0.0.1:${upPort}`,
+          enabled: true,
+          reviewStatus: 'none',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      // 统一网关 Unix Socket 通道：注入带前缀的 portal-chrome.js 与 data-aap-base
+      const sockHtml = await get({ socketPath, path: `${PREFIX}/app/up-gw/` });
+      expect(sockHtml.status).toBe(200);
+      expect(sockHtml.body).toContain(
+        `<script src="${PREFIX}/portal-chrome.js" data-aap-app="up-gw" data-aap-base="${PREFIX}" defer></script>`,
+      );
+      const sockJs = await get({ socketPath, path: `${PREFIX}/portal-chrome.js` });
+      expect(sockJs.status).toBe(200);
+      expect(sockJs.body).toContain('#aap-chrome');
+
+      // 直连 TCP 通道：注入根路径 portal-chrome.js 与空 data-aap-base
+      const tcpHtml = await get({ hostname: '127.0.0.1', port: new URL(tcpUrl).port, path: '/app/up-gw/' });
+      expect(tcpHtml.status).toBe(200);
+      expect(tcpHtml.body).toContain(
+        '<script src="/portal-chrome.js" data-aap-app="up-gw" data-aap-base="" defer></script>',
+      );
+      const tcpJs = await get({ hostname: '127.0.0.1', port: new URL(tcpUrl).port, path: '/portal-chrome.js' });
+      expect(tcpJs.status).toBe(200);
+      expect(tcpJs.body).toContain('#aap-chrome');
+    } finally {
+      mockUp.closeAllConnections();
+      await new Promise<void>((r) => mockUp.close(() => r()));
+    }
   });
 });

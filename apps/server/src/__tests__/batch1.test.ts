@@ -213,8 +213,16 @@ describe('Batch 1: Logout CSRF 修复与悬浮条上下文', () => {
     expect(js).toContain("method:'POST'");
     expect(js).toContain('window.__aapNativeFetch');
     expect(injectChrome('<html><body>hi</body></html>', 'demo')).toContain('data-aap-base=');
+    // 幂等与防误判：内联脚本里的 "/portal-chrome.js" 和 "</body>" 字面量不得阻断或错位注入
+    const withInline = '<html><head><script>var s="/portal-chrome.js",t="</body>";</script></head><body>ok</body></html>';
+    const injectedOnce = injectChrome(withInline, 'demo', '/app/ai-app-portal');
+    expect(injectedOnce).toContain(
+      'ok<script src="/app/ai-app-portal/portal-chrome.js" data-aap-app="demo" data-aap-base="/app/ai-app-portal" defer></script></body>',
+    );
+    expect(injectChrome(injectedOnce, 'demo', '/app/ai-app-portal')).toBe(injectedOnce);
 
-    // 反代上游 HTML 注入的 routeFix 绝不可豁免 /api/auth/（防劫持上游应用自身的 /api/auth/* 身份接口）
+    // 反代上游 HTML 注入的 routeFix 绝不可豁免 /api/auth/（防劫持上游应用自身的 /api/auth/* 身份接口），
+    // 且 routeFix 中的 "/portal-chrome.js" 字面量不得抑制悬浮条 <script src="/portal-chrome.js"> 注入
     const mockUp = http.createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><html><head></head><body>ok</body></html>');
@@ -243,7 +251,9 @@ describe('Batch 1: Logout CSRF 修复与悬浮条上下文', () => {
       const html = await proxied.text();
       expect(html).toContain('window.__aapNativeFetch');
       expect(html).not.toContain('/api/auth/');
+      expect(html).toContain('<script src="/portal-chrome.js" data-aap-app="up-auth-test" data-aap-base="" defer></script>');
     } finally {
+      mockUp.closeAllConnections();
       await new Promise<void>((r) => mockUp.close(() => r()));
     }
 

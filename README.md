@@ -33,7 +33,7 @@
 ```bash
 pnpm install
 pnpm dev          # server: http://localhost:8080 · web: http://localhost:5173
-pnpm test          # 单元/集成测试（服务端 20 个文件 203 用例）
+pnpm test          # 单元/集成测试（服务端 20 个文件 204 用例）
 pnpm test:e2e      # Playwright 端到端（7 条用例，覆盖 M1 主链路与 v0.3 MCP/回滚/热备，支持连续重入）
 pnpm typecheck     # 全部类型检查
 ```

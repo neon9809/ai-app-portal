@@ -25,7 +25,7 @@
 pnpm install
 pnpm dev                        # server:8080（tsx watch）+ web:5173（Vite，代理 /api 与 /app）
 pnpm build                      # shared → server → web（生产产物 apps/web/dist）
-pnpm test                       # 服务端测试（vitest，20 个文件 203 用例）
+pnpm test                       # 服务端测试（vitest，20 个文件 204 用例）
 pnpm test:e2e                   # Playwright 端到端（7 条用例：M1 主链路 + v0.3 MCP/回滚/热备，支持连续重入）
 pnpm typecheck                  # 全仓类型检查
 pnpm db:generate                # drizzle-kit 生成迁移（schema 变更后必跑）
