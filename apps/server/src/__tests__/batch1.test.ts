@@ -212,6 +212,11 @@ describe('Batch 1: Logout CSRF 修复与悬浮条上下文', () => {
     expect(Buffer.byteLength(js, 'utf8')).toBeLessThan(4096);
     expect(js).toContain("method:'POST'");
     expect(js).toContain('window.__aapNativeFetch');
+    // 默认收起为悬浮球、点击展开；悬浮条不再渲染额度（额度到个人中心查看）
+    expect(js).toContain("'aap-chrome-ball'");
+    expect(js).toContain('#aap-chrome.on{display:flex}');
+    expect(js).not.toContain('tokenBalance');
+    expect(js).not.toContain('额度');
     expect(injectChrome('<html><body>hi</body></html>', 'demo')).toContain('data-aap-base=');
     // 幂等与防误判：内联脚本里的 "/portal-chrome.js" 和 "</body>" 字面量不得阻断或错位注入
     const withInline = '<html><head><script>var s="/portal-chrome.js",t="</body>";</script></head><body>ok</body></html>';

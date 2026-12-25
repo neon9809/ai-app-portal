@@ -66,7 +66,7 @@ pnpm --filter @aap/server backup # SQLite VACUUM INTO 在线一致性热备（�
   - `restricted` 登录 + 命中 `app_acl`（分组或账号）任一；**ACL 为空一律拒绝（fail-closed）**，保存或审核通过选 `restricted` 且受众为空时返回 `400 ACL_EMPTY`；归属者与管理员恒可见；**PUT 更新应用与审核通过均在同一事务落 ACL**
   - `private` 仅归属者（用户自建与 MCP 直推应用默认；门户对非归属者隐藏卡片）
 - passUser 身份注入：`X-AAP-Identity`（base64url JSON：uid/kind/subject/aud/jti/iat/exp）+ `X-AAP-Identity-Sig`（HMAC-SHA256，密钥 `AAP_SIGN_SECRET`）。应用侧验签参考 `gateway/identity.ts` 的 `verifyIdentity`（aud 与 (kind,uid) 契约必查）。验签密钥自动下发：passUser 的 .aap 包沙箱 env 注入 `AAP_SIGN_SECRET`，上游应用在应用表单勾选时显示复制（详见 §3 密钥查看）。客户端自带的身份头在代理入口一律剥除（HTTP/WS/沙箱反代同一张剥离表），仅网关签名注入的可信。
-- 统一页面元素：HTML 响应自动注入 `/portal-chrome.js`（纯原生 DOM `<4KB`，含应用门户 / 切换应用 / 剩余额度徽标 / 个人中心 / 用户名 / POST 退出登录；反代猴补丁显式豁免门户路径与 `data-aap-base` 前缀）；已彻底移除 `GET /api/auth/logout` 防 Logout CSRF。覆盖三条通道：HTML 托管直出、persistent 反代直连（2MB 上限）、沙箱外壳层。包作者须预留右上角空间（建议 320×48px）且不得自建登录。
+- 统一页面元素：HTML 响应自动注入 `/portal-chrome.js`（纯原生 DOM `<4KB`，默认收起为右上角悬浮球，点击展开胶囊条：应用门户 / 切换应用 / 个人中心 / 用户名 / POST 退出登录，不展示额度（额度在个人中心查看）；反代猴补丁显式豁免门户路径与 `data-aap-base` 前缀）；已彻底移除 `GET /api/auth/logout` 防 Logout CSRF。覆盖三条通道：HTML 托管直出、persistent 反代直连（2MB 上限）、沙箱外壳层。包作者须预留右上角空间（建议 56×56px，悬浮球常驻于此；展开后的胶囊条临时浮于页面之上）且不得自建登录。
 
 ## 5. LLM 网关（/v1/*，M2）
 

@@ -155,7 +155,7 @@ M1–M4 核心已交付；测试数与实装明细以 `docs/DEVELOPMENT.md` 为�
 - **M3 计费**：功能订阅套餐（开通入分组/续费顺延/到期自动降级出组）；额度充值与**卡券码**（AAP-XXXX-XXXX-XXXX，原子兑换防双花，可作废/设有效期）；运营面板（套餐 CRUD/订单确认/余额消耗排行/应用热度/成本毛利）；manual 支付渠道首发（adapter 接口可扩）
 - **可见性模型（P + v0.3）**：public / login / restricted（ACL：分组或账号任一命中，空 ACL 一律 fail-closed 拒绝并返回 400 `ACL_EMPTY`）/ private（仅归属者，用户自建与 MCP 直推默认，门户对他人隐藏）；用户分组 = 订阅等级载体
 - **通知通道**：MAIL_PROVIDER = smtp | resend（Resend 仅需 API Key，from 留空用沙箱发件人）；日志兜底（内网离线）；`SHOW_TOPUP_PANEL` 可隐藏用户充值面板
-- **统一页面元素（已实装）**：`portal-chrome.js` 注入所有代理/托管 HTML（应用门户 / 切换应用 / 剩余额度徽标 / 个人中心 / 用户名 / POST `/api/auth/logout` 退出登录，已删 `GET /api/auth/logout` 防 CSRF）；幂等失败静默
+- **统一页面元素（已实装）**：`portal-chrome.js` 注入所有代理/托管 HTML（默认收起为右上角悬浮球，点击展开：应用门户 / 切换应用 / 个人中心 / 用户名 / POST `/api/auth/logout` 退出登录；不展示额度，已删 `GET /api/auth/logout` 防 CSRF）；幂等失败静默
 - **管理后台体验（P）**：九个功能域选项卡（总览/站点设置/应用管理/用户与注册/安全/通知通道/证书/LLM 网关/运营）+ 左侧竖向首配向导（可收起，完成自动隐藏）；设置项控件化（choiceLabels 下拉/bool 开关/int 数字框/取色器/密码+审计查看）与 `exclusiveOf` 互斥渲染（SMTP vs Resend）；展示降噪（短标签+tooltip 收纳描述与配置键，仅 defaultsWork=false 显示「需配置」）；密钥查看端点 `GET /api/admin/secrets/:key`（记审计）
 - **LLM 凭据签发已收敛为自动**：包上传即自动签发运行时凭据（tokenEnc 加密保管，运行时按 appId 注入；未声明 llm 的包凭据仅服务 egress，LLM 调用被网关能力闸 403），管理端手动签发表单已移除，仅保留凭据列表与吊销；用户调额入口在运营面板
 - **更名记录**：X-Office-*→X-AAP-*；WEBUI_SIGN_SECRET→AAP_SIGN_SECRET（settings 表，首启随机/env 初值，管理端高级项可查看需审计）；邮件通道→通知通道；会员→功能订阅
