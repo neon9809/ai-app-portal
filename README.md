@@ -47,7 +47,7 @@ pnpm typecheck     # 全部类型检查
   1. 构建多架构镜像（amd64/arm64）并发布到 **ghcr.io/neon9809/ai-app-portal**（main → `latest`，tag → 版本号）
   2. 真实容器冒烟（`/api/health`）；原生 **FPK**（x86/arm 双包，载荷为自包含包、统一网关入口，不依赖镜像拉取）按架构矩阵并行构建 → 附着到 GitHub Release
 
-发布只走 ghcr.io（Docker Hub 不使用）。tag 版本必须与根 `package.json.version`（当前 `0.3.1`）一致。安全漏洞披露见 [SECURITY.md](SECURITY.md)。
+发布只走 ghcr.io（Docker Hub 不使用）。tag 版本必须与根 `package.json.version`（当前 `0.3.2`）一致。安全漏洞披露见 [SECURITY.md](SECURITY.md)。
 
 ## 核心能力（当前实现）
 

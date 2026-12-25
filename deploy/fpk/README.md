@@ -54,11 +54,11 @@ ai-app-portal/
 
 # 打包：版本 + 平台（x86|arm|all）
 # 带开发者证书签名（需已安装官方 fnpack）：
-FPK_KEY=./developer.key FPK_CERT=./developer.crt ./deploy/fpk/build-fpk.sh 0.3.1 all
+FPK_KEY=./developer.key FPK_CERT=./developer.crt ./deploy/fpk/build-fpk.sh 0.3.2 all
 
 # 或无证书本地调试（未签名）：
-./deploy/fpk/build-fpk.sh 0.3.1 all
-# → dist/ai-app-portal_0.3.1_x86.fpk / _arm.fpk
+./deploy/fpk/build-fpk.sh 0.3.2 all
+# → dist/ai-app-portal_0.3.2_x86.fpk / _arm.fpk
 ```
 
 **CI 自动签名**：在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 配置 `FPK_SIGNING_KEY`（开发者私钥 PEM 原文）与 `FPK_SIGNING_CERT`（开发者证书 PEM 原文）后，`.github/workflows/docker-publish.yml` 会自动下载官方 `fnpack`（V1.3.4，含 SHA-256 校验）完成签名，并对 `META-INF/developer.crt`、`signature.json` 与全量文件 `checksums.json` 执行完整性校验；`main` 与 `v*` tag 正式发版强制要求已签名。
