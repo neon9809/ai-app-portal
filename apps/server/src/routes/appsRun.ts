@@ -11,7 +11,7 @@
 import fs, { statfsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import express, { Router } from 'express';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getDb, getSqlite } from '../db/index.js';
 import { appRuns, apps } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
@@ -396,7 +396,7 @@ appsRunRouter.get(
     const rows = getDb()
       .select()
       .from(apps)
-      .where(and(eq(apps.ownerUserId, uid), eq(apps.kind, 'package')))
+      .where(and(eq(apps.ownerUserId, uid), inArray(apps.kind, ['package', 'html'])))
       .orderBy(sql`updated_at DESC`)
       .all();
     res.json({
@@ -427,7 +427,9 @@ appsRunRouter.post(
     if (app.ownerUserId !== req.user!.id && req.user!.role !== 'admin') {
       throw new HttpError(403, 'FORBIDDEN', '只有归属者可以提交审核');
     }
-    if (app.kind !== 'package') throw new HttpError(400, 'NOT_PACKAGE', '仅 .neon-aap 包需要审核');
+    if (app.kind !== 'package' && app.kind !== 'html') {
+      throw new HttpError(400, 'NOT_PACKAGE', '仅 .neon-aap 托管应用可提交审核');
+    }
     // 官方签名（信任公钥命中）→ 免审：直接 approved（G4）
     const auto = app.signatureStatus === 'verified';
     getDb()

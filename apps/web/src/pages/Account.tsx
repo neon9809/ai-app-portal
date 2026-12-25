@@ -985,6 +985,7 @@ function MembershipTopupTab(): ReactNode {
 interface MyAppRow {
   id: string;
   name: string;
+  kind?: string;
   runtimeMode: string | null;
   visibility: string;
   reviewStatus: 'none' | 'pending' | 'approved' | 'rejected';
@@ -1060,7 +1061,11 @@ function MyAppsTab(): ReactNode {
           dataSource={mine.data?.apps ?? []}
           columns={[
             { title: '应用', dataIndex: 'id', width: 160 },
-            { title: '运行', width: 100, render: (_, r) => (r.runtimeMode === 'invoked' ? '按调用' : r.runtimeMode === 'persistent' ? '持久服务' : '—') },
+            {
+              title: '运行',
+              width: 100,
+              render: (_, r) => (r.runtimeMode === 'invoked' ? '按调用' : r.runtimeMode === 'persistent' ? '持久服务' : r.kind === 'html' ? 'HTML' : '—'),
+            },
             { title: '审核', width: 110, render: (_, r) => REVIEW_TAG[r.reviewStatus] ?? <Tag>{r.reviewStatus}</Tag> },
             {
               title: '驳回理由',
