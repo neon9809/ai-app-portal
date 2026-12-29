@@ -242,10 +242,14 @@ jobs:
 
   release_fpk:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build_fpk
+    needs: [build_fpk, build_and_push_image]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: 提取版本号（去 v 前缀）
+        id: ver
+        run: echo "ver=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
       - name: 汇集双架构 FPK
         uses: actions/download-artifact@v4
         with:
@@ -261,15 +265,15 @@ jobs:
             dist/*.fpk
             dist/SHA256SUMS_*.txt
           body: |
-            ## AI应用门户
+            ## AI应用门户 v${{ steps.ver.outputs.ver }}
 
-            解决 agent 写完代码之后的「下一站」：agent 生成的网页 / 小工具 / Python 应用按 .neon-aap 规范一键上架，他人点开即用，无需装环境。自托管 AI 应用网关 + 门户：统一入口 / 自动 HTTPS / 登录鉴权 / 主题品牌 / LLM 网关 / 计费。
+            解决 agent 写完代码之后的「下一站」：agent 生成的网页 / 小工具 / Python 应用按 .neon-aap 规范一键上架，他人点开即用，无需装环境。自托管 AI 应用网关 + 门户：统一入口 / 自动 HTTPS / 登录鉴权 / 主题品牌 / LLM 网关 / 计费 / 内置 MCP Server。
 
             ## 部署方式
 
-            - **飞牛 fnOS（原生 FPK）**：按设备架构下载 `ai-app-portal_<版本>_x86.fpk`（x86 设备）或 `ai-app-portal_<版本>_arm.fpk`（ARM 设备），应用中心手动安装；校验和见 `SHA256SUMS_*.txt`。桌面图标经统一网关进入，业务鉴权由门户自带账号体系完成；管理员初始密码在应用数据目录 `app.log`（TRIM_PKGVAR），登录后请立即改密并绑定 MFA。
+            - **飞牛 fnOS（原生已签名 FPK）**：按设备架构下载 `ai-app-portal_${{ steps.ver.outputs.ver }}_x86.fpk`（x86 设备）或 `ai-app-portal_${{ steps.ver.outputs.ver }}_arm.fpk`（ARM 设备），应用中心手动安装；校验和见 `SHA256SUMS_*.txt`。桌面图标经统一网关进入，业务鉴权由门户自带账号体系完成；管理员初始密码在应用数据目录 `app.log`（TRIM_PKGVAR），登录后请立即改密并绑定 MFA。
             - **Docker 多架构镜像**（amd64/arm64，非飞牛环境）：
-              ```
-              docker pull ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+              ```bash
+              docker pull ghcr.io/${{ github.repository }}:${{ steps.ver.outputs.ver }}
               ```
               管理员初始密码打印在容器日志（`docker logs`）。
