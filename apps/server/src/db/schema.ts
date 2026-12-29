@@ -205,6 +205,15 @@ export const inviteCodes = sqliteTable('invite_codes', {
   createdAt: integer('created_at').notNull(),
 });
 
+// ---------- 应用分组（首页分类展示；未归组应用归属内置「默认分组」） ----------
+
+export const appGroups = sqliteTable('app_groups', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  name: text('name').notNull().unique(),
+  sort: integer('sort').notNull().default(0),
+  createdAt: integer('created_at').notNull(),
+});
+
 // ---------- B4：应用注册 ----------
 
 export const apps = sqliteTable('apps', {
@@ -213,6 +222,8 @@ export const apps = sqliteTable('apps', {
   description: text('description').notNull().default(''),
   icon: text('icon'),
   category: text('category').notNull().default('未分类'),
+  /** 所属应用分组 ID（null = 默认分组；分组被删时置 null 回到默认分组） */
+  groupId: integer('group_id').references(() => appGroups.id, { onDelete: 'set null' }),
   /** 'public' 公开 | 'login' 需登录 | 'restricted' 指定分组与账号 | 'private' 仅归属者 */
   visibility: text('visibility').notNull().default('login'),
   /** 应用形态：upstream 反代上游 | html 门户托管的静态页（简单 HTML / .neon-aap html 包） */
@@ -610,4 +621,43 @@ export const userPats = sqliteTable(
   },
   (t) => [index('user_pats_user_idx').on(t.userId)],
 );
+
+// ---------- 首页用户置顶与最近使用（登录态生效） ----------
+
+export const userPinnedApps = sqliteTable(
+  'user_pinned_apps',
+  {
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    appId: text('app_id')
+      .notNull()
+      .references(() => apps.id, { onDelete: 'cascade' }),
+    sort: integer('sort').notNull().default(0),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.appId] }),
+    index('user_pinned_apps_user_idx').on(t.userId, t.sort, t.createdAt),
+  ],
+);
+
+export const userRecentApps = sqliteTable(
+  'user_recent_apps',
+  {
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    appId: text('app_id')
+      .notNull()
+      .references(() => apps.id, { onDelete: 'cascade' }),
+    lastUsedAt: integer('last_used_at').notNull(),
+    useCount: integer('use_count').notNull().default(1),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.appId] }),
+    index('user_recent_apps_user_idx').on(t.userId, t.lastUsedAt),
+  ],
+);
+
 

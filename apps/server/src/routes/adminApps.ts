@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
+import { DEFAULT_APP_GROUP_NAME } from '@aap/shared';
 import { getDb } from '../db/index.js';
 import { apps, llmAppTokens } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
@@ -21,10 +22,21 @@ import { audit } from '../lib/audit.js';
 import { probeAll } from '../gateway/health.js';
 import { stopPersistentFor } from '../lib/sandbox.js';
 import { deployPackageRelease } from '../lib/appReleases.js';
+import {
+  countDefaultGroupApps,
+  createAppGroup,
+  deleteAppGroup,
+  getAppGroupAppIds,
+  listAppGroups,
+  resolveAppGroupInput,
+  setAppGroupApps,
+  updateAppGroup,
+} from '../lib/appGroups.js';
 
 export const adminAppsRouter = Router();
 
 adminAppsRouter.use('/admin/apps', requireAdmin);
+adminAppsRouter.use('/admin/app-groups', requireAdmin);
 
 interface AppPayload {
   id?: string;
@@ -32,6 +44,7 @@ interface AppPayload {
   description?: string;
   icon?: string;
   category?: string;
+  groupId?: number | null;
   visibility?: string;
   passUser?: boolean;
   upstream?: string;
@@ -92,18 +105,23 @@ function parseUpstream(upstream: string): URL {
 adminAppsRouter.get(
   '/admin/apps',
   h(async (_req, res) => {
+    const groupById = new Map(listAppGroups().map((g) => [g.id, g]));
     res.json({
       // passUser 身份链验签密钥（同「安全 → 高级项」AAP_SIGN_SECRET）：前端在应用
       // 表单勾选 passUser 时展示，供上游应用复制配置；沙箱侧由 baseEnv 自动注入
       signSecret: getSetting('AAP_SIGN_SECRET') ?? '',
       apps: listApps().map((a) => {
         const acl = getAcl(a.id);
+        const grp = a.groupId != null ? groupById.get(a.groupId) : undefined;
+        const groupName = grp ? grp.name : DEFAULT_APP_GROUP_NAME;
         return {
           id: a.id,
           name: a.name,
           description: a.description,
           icon: a.icon,
-          category: a.category,
+          category: groupName,
+          groupId: grp ? grp.id : null,
+          groupName,
           visibility: a.visibility,
           passUser: a.passUser,
           upstream: a.upstream,
@@ -141,6 +159,7 @@ adminAppsRouter.post(
     if (!VISIBILITIES.has(visibility)) {
       throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/restricted/private');
     }
+    const resolvedGroup = resolveAppGroupInput(body.groupId);
     const allowGroupIds = body.allowedGroupIds ?? body.allowGroupIds ?? [];
     const allowUserIds = body.allowedUserIds ?? body.allowUserIds ?? [];
     ensureRestrictedAcl(visibility, allowGroupIds, allowUserIds);
@@ -153,7 +172,8 @@ adminAppsRouter.post(
         name: body.name.trim(),
         description: body.description?.trim() ?? '',
         icon: body.icon ?? null,
-        category: body.category?.trim() || '未分类',
+        category: resolvedGroup.groupName,
+        groupId: resolvedGroup.groupId,
         visibility,
         kind: (body.kind as string) ?? 'upstream',
         ownerUserId: req.user!.id,
@@ -207,7 +227,13 @@ adminAppsRouter.put(
     if (body.name !== undefined) patch.name = body.name.trim();
     if (body.description !== undefined) patch.description = body.description;
     if (body.icon !== undefined) patch.icon = body.icon;
-    if (body.category !== undefined) patch.category = body.category;
+    if (body.groupId !== undefined) {
+      const resolvedGroup = resolveAppGroupInput(body.groupId);
+      patch.groupId = resolvedGroup.groupId;
+      patch.category = resolvedGroup.groupName;
+    } else if (body.category !== undefined) {
+      patch.category = body.category;
+    }
     if (body.visibility !== undefined) {
       if (!VISIBILITIES.has(body.visibility)) throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/restricted/private');
       patch.visibility = body.visibility;
@@ -315,6 +341,7 @@ adminAppsRouter.post(
       name?: string;
       description?: string;
       html?: string;
+      groupId?: number | null;
       visibility?: string;
       allowedGroupIds?: number[];
       allowedUserIds?: number[];
@@ -332,6 +359,7 @@ adminAppsRouter.post(
     if (html.length > 2 * 1024 * 1024) throw new HttpError(400, 'HTML_TOO_LARGE', '页面过大（≤2MB）');
     const visibility = body.visibility ?? 'login';
     if (!VISIBILITIES.has(visibility)) throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略非法');
+    const resolvedGroup = resolveAppGroupInput(body.groupId);
     const allowGroupIds = body.allowedGroupIds ?? body.allowGroupIds ?? [];
     const allowUserIds = body.allowedUserIds ?? body.allowUserIds ?? [];
     ensureRestrictedAcl(visibility, allowGroupIds, allowUserIds);
@@ -344,7 +372,8 @@ adminAppsRouter.post(
         id,
         name: body.name.trim(),
         description: body.description?.trim() ?? '',
-        category: '网页工具',
+        category: resolvedGroup.groupName,
+        groupId: resolvedGroup.groupId,
         visibility,
         kind: 'html',
         ownerUserId: req.user!.id,
@@ -419,6 +448,7 @@ adminAppsRouter.post(
       filename?: string;
       dataBase64?: string;
       visibility?: string;
+      groupId?: number | null;
       allowedGroupIds?: number[];
       allowedUserIds?: number[];
       allowGroupIds?: number[];
@@ -453,6 +483,7 @@ adminAppsRouter.post(
       ip: req.clientIp ?? null,
       channel: 'admin',
       visibility: body.visibility,
+      groupId: body.groupId,
       allowGroupIds,
       allowUserIds,
       passUser: body.passUser,
@@ -479,5 +510,69 @@ adminAppsRouter.post(
         pendingRuntime: !isHtml,
       },
     });
+  }),
+);
+
+// ---------- 应用分组管理（首页分类展示） ----------
+
+adminAppsRouter.get(
+  '/admin/app-groups',
+  h(async (_req, res) => {
+    res.json({
+      defaultGroupName: DEFAULT_APP_GROUP_NAME,
+      defaultGroupAppCount: countDefaultGroupApps(),
+      groups: listAppGroups(),
+    });
+  }),
+);
+
+adminAppsRouter.post(
+  '/admin/app-groups',
+  h(async (req, res) => {
+    const body = (req.body ?? {}) as { name?: string; sort?: number };
+    const id = createAppGroup(String(body.name ?? ''), body.sort);
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.app_group.create', {
+      id,
+      name: String(body.name ?? '').trim(),
+    });
+    res.json({ ok: true, id });
+  }),
+);
+
+adminAppsRouter.put(
+  '/admin/app-groups/:id',
+  h(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'INVALID_ID', '无效的分组 ID');
+    const body = (req.body ?? {}) as { name?: string; sort?: number; appIds?: string[] };
+    if (body.name !== undefined || body.sort !== undefined) {
+      updateAppGroup(id, { name: body.name, sort: body.sort });
+    }
+    if (body.appIds !== undefined) {
+      if (!Array.isArray(body.appIds)) throw new HttpError(400, 'INVALID_APP_IDS', 'appIds 必须是数组');
+      setAppGroupApps(id, body.appIds);
+    }
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.app_group.update', { id });
+    res.json({ ok: true });
+  }),
+);
+
+adminAppsRouter.delete(
+  '/admin/app-groups/:id',
+  h(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'INVALID_ID', '无效的分组 ID');
+    deleteAppGroup(id);
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.app_group.delete', { id });
+    res.json({ ok: true });
+  }),
+);
+
+adminAppsRouter.get(
+  '/admin/app-groups/:id/apps',
+  h(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'INVALID_ID', '无效的分组 ID');
+    res.json({ appIds: getAppGroupAppIds(id) });
   }),
 );

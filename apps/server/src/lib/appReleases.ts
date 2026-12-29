@@ -31,6 +31,7 @@ import {
   validateManifest,
 } from '../gateway/staticApp.js';
 import { findApp, setAcl } from '../gateway/registry.js';
+import { resolveAppGroupInput } from './appGroups.js';
 
 const VERSION_SAFE_RE = /^[A-Za-z0-9._+-]{1,32}$/;
 const POINTER_FILE = '.current';
@@ -323,6 +324,7 @@ export interface DeployReleaseOptions {
   ip: string | null;
   channel: 'admin' | 'user' | 'mcp';
   visibility?: string;
+  groupId?: number | null;
   allowGroupIds?: number[];
   allowUserIds?: number[];
   passUser?: boolean;
@@ -446,6 +448,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
   if (!existing) {
     const visibility = opts.channel === 'mcp' ? 'private' : (opts.visibility ?? 'private');
     const reviewStatus = opts.channel === 'mcp' ? 'none' : opts.channel === 'admin' || verified ? 'approved' : 'none';
+    const resolvedGroup = resolveAppGroupInput(opts.channel === 'admin' ? opts.groupId : null);
     const tx = getSqlite().transaction(() => {
       getDb()
         .insert(apps)
@@ -453,7 +456,8 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
           id: appId,
           name: manifest.displayName,
           description: String(rawManifest.description ?? ''),
-          category: opts.channel === 'mcp' ? 'Agent 创建' : '用户提交',
+          category: resolvedGroup.groupName,
+          groupId: resolvedGroup.groupId,
           visibility,
           kind: isHtml ? 'html' : 'package',
           ownerUserId: opts.actorUserId,
@@ -572,6 +576,13 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
 
   // 立即切换生效（私有应用 / 管理员通道 / 官方签名免审）
   const nextReview = isAdmin || verified ? 'approved' : existing.reviewStatus;
+  const groupPatch =
+    opts.channel === 'admin' && opts.groupId !== undefined
+      ? (() => {
+          const g = resolveAppGroupInput(opts.groupId);
+          return { groupId: g.groupId, category: g.groupName };
+        })()
+      : {};
   const tx = getSqlite().transaction(() => {
     getDb()
       .insert(appReleases)
@@ -596,6 +607,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
         manifestJson: mergedManifest,
         signatureStatus: signatureCheck.status,
         reviewStatus: nextReview,
+        ...groupPatch,
         ...(opts.channel === 'admin' && opts.visibility ? { visibility: opts.visibility } : {}),
         ...(opts.passUser !== undefined ? { passUser: opts.passUser } : {}),
         ...(opts.urlSecret !== undefined ? { urlSecretEnc: opts.urlSecret ? encryptSecret(opts.urlSecret) : null } : {}),

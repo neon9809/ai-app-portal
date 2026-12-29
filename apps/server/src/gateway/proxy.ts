@@ -25,6 +25,7 @@ import { getSettingBool, getSettingInt } from '../lib/settings.js';
 import { injectChrome, serveHtmlApp, serveSandboxShell, needsIframeSandbox, stripRawPrefix, RAW_SANDBOX_CSP } from './staticApp.js';
 import { ensurePersistent, touchByPort } from '../lib/sandbox.js';
 import { missingRequiredEnv } from '../lib/appEnv.js';
+import { recordRecentAppUse } from '../lib/appGroups.js';
 import http from 'node:http';
 
 export const gatewayRouter = Router();
@@ -259,6 +260,21 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
   const userKey = user ? `${user.kind}:${user.id}` : null;
   if (!allowRequest(userKey, req.clientIp ?? 'unknown')) {
     return htmlError(res, 429, '请求过于频繁', '请稍后再试');
+  }
+
+  // 登录用户打开应用入口/页面导航时记录最近使用（供首页未置顶时的「最近使用」区）
+  if (user && user.authState === 'full' && req.method === 'GET') {
+    const rawSub = String((req.params[0] as string | undefined) ?? '');
+    const accept = String(req.headers.accept ?? '');
+    const fetchDest = String(req.headers['sec-fetch-dest'] ?? '');
+    const isEntryVisit =
+      rawSub === '' ||
+      rawSub === '/' ||
+      fetchDest === 'document' ||
+      (accept.includes('text/html') && req.headers['x-requested-with'] !== 'XMLHttpRequest');
+    if (isEntryVisit) {
+      recordRecentAppUse(user.id, app.id);
+    }
   }
 
   // 门户托管应用（简单 HTML / .neon-aap 包）不走上游

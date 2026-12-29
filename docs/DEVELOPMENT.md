@@ -25,8 +25,8 @@
 pnpm install
 pnpm dev                        # server:8080（tsx watch）+ web:5173（Vite，代理 /api 与 /app）
 pnpm build                      # shared → server → web（生产产物 apps/web/dist）
-pnpm test                       # 服务端测试（vitest，20 个文件 204 用例）
-pnpm test:e2e                   # Playwright 端到端（7 条用例：M1 主链路 + v0.3 MCP/回滚/热备，支持连续重入）
+pnpm test                       # 服务端测试（vitest，21 个文件 209 用例）
+pnpm test:e2e                   # Playwright 端到端（8 条用例：M1 主链路 + v0.3 MCP/回滚/热备/首页分组与可见性，支持连续重入）
 pnpm typecheck                  # 全仓类型检查
 pnpm db:generate                # drizzle-kit 生成迁移（schema 变更后必跑）
 pnpm --filter @aap/server backup # SQLite VACUUM INTO 在线一致性热备（可配 cron）
@@ -41,7 +41,7 @@ pnpm --filter @aap/server backup # SQLite VACUUM INTO 在线一致性热备（�
 
 密钥查看：secret 型默认不可读；`GET /api/admin/secrets/:key` 可查看（记审计），管理界面同路径有「查看」按钮——自研应用接入验签（`AAP_SIGN_SECRET`）从这里取。passUser 应用免手动取值：勾选「注入用户身份」的 .aap 包沙箱自动注入 `AAP_SIGN_SECRET`（baseEnv）；上游应用在管理后台应用表单勾选 passUser 时直接显示复制。后台轮换密钥（stopAllPersistent）或切换 passUser 开关（stopPersistentFor）自动停起 persistent 进程，下次访问以新配置拉起。
 
-主要分组：站点与品牌 / 注册与账号 / 人机验证 / 通知通道（验证码发信：SMTP 或 Resend）/ 证书与 HTTPS / 安全与限流 / 应用网关 / 计费。
+主要分组：站点与品牌 / 首页展示与可见性 / 注册与账号 / 人机验证 / 通知通道（验证码发信：SMTP 或 Resend）/ 证书与 HTTPS / 安全与限流 / 应用网关 / 计费。
 
 管理端渲染约定（`apps/web/src/pages/Admin.tsx`）：
 - 每项按元数据选控件：`choiceLabels` → 下拉（中文选项）、bool → 开关、`secret` → 密码框 + 「查看」（`GET /api/admin/secrets/:key`，记审计）、int → 数字框
@@ -60,11 +60,13 @@ pnpm --filter @aap/server backup # SQLite VACUUM INTO 在线一致性热备（�
 - WebSocket：HTTP、HTTPS 与 Unix Socket 均挂 `upgrade` → 路径匹配 → 会话鉴权 → 三态门禁 → TCP 管道；`persistent` 沙箱应用的 WS 经同一门禁透传到沙箱端口（**转发前剥 `/app/<id>` 前缀并下发 `x-forwarded-prefix`**，raw 通道剥除 raw 段）；`wsproxy.ts` 按 `sessionId` 登记活跃双工管道，用户登出/被踢/凭据或角色变更时实时断连。
 - **安全加固（2026-09-14 + v0.3）**：网关错误页全参数 HTML 转义 + `/app/:id` isSlug 校验；托管应用越界判断改 `path.relative`；`display_name` 剥 HTML 敏感字符 + 限长；persistent 沙箱响应头套用 `RESP_STRIP` 并逐请求注入签名身份头；persistent 崩溃重启计数随条目继承；invoked stdout/stderr 捕获 512KB 上限 + 执行排队上限 64；`master.key` 仅 `ENOENT` 时原子创建（0600），损坏/截断立即 fail-closed 拒启绝不覆盖。
 - 限流：真令牌桶双维度（每用户 + 每 IP 兜底），`RATE_USER_PER_MIN` / `RATE_IP_PER_MIN`；IP 维度按 `TRUST_PROXY` 解析（经 fnOS 统一网关 Unix Socket 时同样解析网关头），HTTP 与 WS upgrade 同语义。
-- 可见性 `visibility`：
+- **应用分组与首页顶部置顶/最近区（`lib/appGroups.ts`）**：取消旧的「网页工具 / 未分类 / 用户提交 / Agent 创建」自动分类，统一引入「应用分组」（`app_groups` 表 + `apps.group_id`，默认 `NULL` 即内置「默认分组」）；管理后台「应用管理 → 应用分组管理」支持分组增删改、排序权重与批量分配应用（删组自动回退默认分组），首页按自定义分组排序展示、未分组应用归入「默认分组」，各分组内应用按字母序排列。已登录用户在首页顶部拥有「置顶应用」区（`/api/user/pinned-apps`，点击卡片右上角图钉即置顶/取消置顶）；未设置任何置顶时自动回退展示「最近使用」区（`user_recent_apps`，访问 `/app/<id>/` 或运行工具时按用户去抖记录）。
+- 可见性 `visibility` 与首页展示配置：
   - `public` 全员（含匿名）
   - `login` 全部登录用户
   - `restricted` 登录 + 命中 `app_acl`（分组或账号）任一；**ACL 为空一律拒绝（fail-closed）**，保存或审核通过选 `restricted` 且受众为空时返回 `400 ACL_EMPTY`；归属者与管理员恒可见；**PUT 更新应用与审核通过均在同一事务落 ACL**
-  - `private` 仅归属者（用户自建与 MCP 直推应用默认；门户对非归属者隐藏卡片）
+  - `private` 仅归属者（用户自建与 MCP 直推应用默认；门户对非归属者与访客始终隐藏卡片）
+  - 首页访客可见范围（`GUEST_APP_VISIBILITY`：`all` 显示全部非私有应用 / `public_only` 仅显示公开应用，**私有应用永不向访客展示**）与卡片可见性标记开关（`SHOW_APP_VISIBILITY_BADGE`：是否显示「公开 / 需登录 / 指定可见 / 仅自己」Tag）均可在管理后台「应用管理 → 首页展示与可见性」即时配置。
 - passUser 身份注入：`X-AAP-Identity`（base64url JSON：uid/kind/subject/aud/jti/iat/exp）+ `X-AAP-Identity-Sig`（HMAC-SHA256，密钥 `AAP_SIGN_SECRET`）。应用侧验签参考 `gateway/identity.ts` 的 `verifyIdentity`（aud 与 (kind,uid) 契约必查）。验签密钥自动下发：passUser 的 .aap 包沙箱 env 注入 `AAP_SIGN_SECRET`，上游应用在应用表单勾选时显示复制（详见 §3 密钥查看）。客户端自带的身份头在代理入口一律剥除（HTTP/WS/沙箱反代同一张剥离表），仅网关签名注入的可信。
 - 统一页面元素：HTML 响应自动注入 `/portal-chrome.js`（纯原生 DOM `<4KB`，默认收起为右上角悬浮球，点击展开胶囊条：应用门户 / 切换应用 / 个人中心 / 用户名 / POST 退出登录，不展示额度（额度在个人中心查看）；反代猴补丁显式豁免门户路径与 `data-aap-base` 前缀）；已彻底移除 `GET /api/auth/logout` 防 Logout CSRF。覆盖三条通道：HTML 托管直出、persistent 反代直连（2MB 上限）、沙箱外壳层。包作者须预留右上角空间（建议 56×56px，悬浮球常驻于此；展开后的胶囊条临时浮于页面之上）且不得自建登录。
 

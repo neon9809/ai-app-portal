@@ -85,6 +85,28 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
     label: '公安备案号',
     group: '站点与品牌', type: 'string', desc: '公安备案号（自动带公安备案查询链接，留空不显示）', initial: () => '', defaultsWork: true },
 
+  // ---- 首页展示与可见性 ----
+  GUEST_APP_VISIBILITY: {
+    label: '未登录访客可见应用',
+    group: '首页展示与可见性',
+    type: 'string',
+    choiceLabels: {
+      all: '全部非私有应用（含需登录/指定可见）',
+      public_only: '仅公开应用',
+    },
+    desc: '未登录访客在门户首页可见的应用范围（私有应用始终隐藏，绝不向访客展示）',
+    initial: () => 'all',
+    defaultsWork: true,
+  },
+  SHOW_APP_VISIBILITY_BADGE: {
+    label: '卡片显示权限标记',
+    group: '首页展示与可见性',
+    type: 'bool',
+    desc: '开启后在首页每张应用卡片上显示「公开 / 需登录 / 指定可见 / 仅自己」可见性标记；关闭则隐藏该标记',
+    initial: () => 'true',
+    defaultsWork: true,
+  },
+
   // ---- 注册与账号（A2） ----
   REGISTRATION_MODE: {
     label: '注册开关',

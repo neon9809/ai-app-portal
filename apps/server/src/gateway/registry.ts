@@ -8,6 +8,7 @@ import { getDb } from '../db/index.js';
 import { apps, appAcl, appReleases } from '../db/schema.js';
 import { decryptSecret } from '../lib/cryptoSecrets.js';
 import { userGroupIds } from '../lib/groups.js';
+import { getSetting } from '../lib/settings.js';
 import { config } from '../config/index.js';
 
 export type AppRow = typeof apps.$inferSelect;
@@ -167,16 +168,32 @@ export function canAccess(
   }
 }
 
-/** 门户卡片是否对该用户展示（private 且非归属者/管理员 → 隐藏；待审/驳回对非归属者同样隐藏，已上线旧版待审新版除外） */
-export function isVisibleInPortal(app: AppRow, user: { id: number; role: string } | null | undefined): boolean {
-  if (isAdminUser(user)) return true;
+/** 门户卡片是否对该用户展示：
+ *  - 管理员可见一切
+ *  - 待审/驳回对非归属者隐藏（已上线旧版待审新版除外）
+ *  - private 对非归属者始终隐藏（无论任何配置，访客永不可见私有应用）
+ *  - 未登录访客（!user 或 authState !== 'full'）：按配置 GUEST_APP_VISIBILITY 决定
+ *    展示全部非私有应用（all）或仅公开应用（public_only）
+ */
+export function isVisibleInPortal(
+  app: AppRow,
+  user: { id: number; role: string; authState?: string } | null | undefined,
+): boolean {
+  const fullUser = user && (user.authState === undefined || user.authState === 'full') ? user : null;
+  if (isAdminUser(fullUser)) return true;
   const stagedPending = app.reviewStatus === 'pending' && app.enabled && hasStagedPendingUpdate(app.id);
   if (
     ((app.reviewStatus === 'pending' && !stagedPending) || app.reviewStatus === 'rejected') &&
-    app.ownerUserId !== user?.id
+    app.ownerUserId !== fullUser?.id
   ) {
     return false;
   }
-  if (app.visibility !== 'private') return true;
-  return Boolean(user && app.ownerUserId === user.id);
+  if (app.visibility === 'private') {
+    return Boolean(fullUser && app.ownerUserId === fullUser.id);
+  }
+  if (!fullUser) {
+    const mode = getSetting('GUEST_APP_VISIBILITY') ?? 'all';
+    if (mode === 'public_only') return app.visibility === 'public';
+  }
+  return true;
 }

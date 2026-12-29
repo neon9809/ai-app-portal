@@ -44,7 +44,7 @@ import { api } from '../api/client';
 import { useSession } from '../state/session';
 import { AppEnvModal } from '../components/AppEnvModal';
 import { AppReleasesDrawer } from '../components/AppReleasesDrawer';
-import type { PublicUser } from '@aap/shared';
+import { DEFAULT_APP_GROUP_NAME, type PublicUser } from '@aap/shared';
 
 // ---------- 类型 ----------
 
@@ -53,6 +53,8 @@ interface AdminApp {
   name: string;
   description: string;
   category: string;
+  groupId: number | null;
+  groupName: string;
   visibility: 'public' | 'login' | 'restricted' | 'private';
   passUser: boolean;
   upstream: string;
@@ -65,6 +67,12 @@ interface AdminApp {
   lastProbeAt: number | null;
   allowGroupIds: number[];
   allowUserIds: number[];
+}
+interface AppGroupRow {
+  id: number;
+  name: string;
+  sort: number;
+  appCount: number;
 }
 interface GroupRow {
   id: number;
@@ -177,6 +185,7 @@ function SettingsForm({
       message.success('已保存并即时生效');
       void qc.invalidateQueries({ queryKey: ['admin-settings'] });
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+      void qc.invalidateQueries({ queryKey: ['apps'] });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -553,6 +562,11 @@ function AppsTab(): ReactNode {
   const [relApp, setRelApp] = useState<AdminApp | null>(null);
 
   const groupsQ = useQuery({ queryKey: ['admin-groups'], queryFn: () => api<{ groups: GroupRow[] }>('/api/admin/groups') });
+  const appGroupsQ = useQuery({
+    queryKey: ['admin-app-groups'],
+    queryFn: () =>
+      api<{ defaultGroupName: string; defaultGroupAppCount: number; groups: AppGroupRow[] }>('/api/admin/app-groups'),
+  });
   const usersQ = useQuery({ queryKey: ['admin-users'], queryFn: () => api<{ users: PublicUser[] }>('/api/admin/users') });
   const appsQ = useQuery({ queryKey: ['admin-apps'], queryFn: () => api<{ apps: AdminApp[]; signSecret?: string }>('/api/admin/apps') });
   // passUser 开关实时跟随表单；勾选时展示身份签名密钥供上游应用复制
@@ -560,6 +574,7 @@ function AppsTab(): ReactNode {
   const signSecret = appsQ.data?.signSecret ?? '';
 
   const groupOptions = (groupsQ.data?.groups ?? []).map((g) => ({ value: g.id, label: g.name }));
+  const appGroupOptions = (appGroupsQ.data?.groups ?? []).map((g) => ({ value: g.id, label: g.name }));
   const userOptions = (usersQ.data?.users ?? []).map((u) => ({ value: u.id, label: `${u.name}（${u.username ?? u.id}）` }));
 
   const VIS_OPTIONS = [
@@ -585,16 +600,18 @@ function AppsTab(): ReactNode {
 
   async function saveApp(values: Record<string, unknown>): Promise<void> {
     try {
+      const payload = { ...values, groupId: values.groupId ?? null };
       if (creating === 'html') {
-        await api('/api/admin/apps/html', { method: 'POST', json: values });
+        await api('/api/admin/apps/html', { method: 'POST', json: payload });
         message.success('HTML 应用已接入并生效');
       } else {
-        await api('/api/admin/apps', { method: 'POST', json: values });
+        await api('/api/admin/apps', { method: 'POST', json: payload });
         message.success('应用已接入并生效');
       }
       setCreating(null);
       form.resetFields();
       void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+      void qc.invalidateQueries({ queryKey: ['admin-app-groups'] });
       void qc.invalidateQueries({ queryKey: ['apps'] });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '保存失败');
@@ -607,12 +624,20 @@ function AppsTab(): ReactNode {
       return;
     }
     try {
-      const acl = form.getFieldsValue() as { allowedGroupIds?: number[]; allowedUserIds?: number[]; passUser?: boolean; urlSecret?: string; visibility?: string };
+      const acl = form.getFieldsValue() as {
+        groupId?: number | null;
+        allowedGroupIds?: number[];
+        allowedUserIds?: number[];
+        passUser?: boolean;
+        urlSecret?: string;
+        visibility?: string;
+      };
       const r = await api<{ app: Record<string, unknown>; llmProvisioned: boolean }>('/api/admin/apps/package', {
         method: 'POST',
         json: {
           filename: pkgFile.name,
           dataBase64: pkgFile.dataBase64,
+          groupId: acl.groupId ?? null,
           visibility: acl.visibility ?? 'private',
           allowedGroupIds: acl.allowedGroupIds ?? [],
           allowedUserIds: acl.allowedUserIds ?? [],
@@ -629,6 +654,7 @@ function AppsTab(): ReactNode {
         6,
       );
       void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+      void qc.invalidateQueries({ queryKey: ['admin-app-groups'] });
       void qc.invalidateQueries({ queryKey: ['apps'] });
       void qc.invalidateQueries({ queryKey: ['llm-tokens'] });
     } catch (err) {
@@ -661,6 +687,7 @@ function AppsTab(): ReactNode {
         json: {
           name: values.name,
           description: values.description,
+          groupId: values.groupId ?? null,
           visibility: values.visibility,
           allowedGroupIds: values.allowedGroupIds ?? [],
           allowedUserIds: values.allowedUserIds ?? [],
@@ -673,6 +700,7 @@ function AppsTab(): ReactNode {
       message.success('已保存并生效');
       setEditing(null);
       void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+      void qc.invalidateQueries({ queryKey: ['admin-app-groups'] });
       void qc.invalidateQueries({ queryKey: ['apps'] });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '保存失败');
@@ -710,13 +738,18 @@ function AppsTab(): ReactNode {
           pagination={false}
           size="small"
           columns={[
-            { title: 'ID', dataIndex: 'id', width: 120 },
-            { title: '名称', dataIndex: 'name', width: 130 },
-            { title: '形态', width: 90, render: (_, r) => <Tag>{KIND_LABEL[r.kind] ?? r.kind}</Tag> },
+            { title: 'ID', dataIndex: 'id', width: 115 },
+            { title: '名称', dataIndex: 'name', width: 125 },
+            {
+              title: '分组',
+              width: 110,
+              render: (_, r) => <Tag color={r.groupId ? 'blue' : undefined}>{r.groupName || DEFAULT_APP_GROUP_NAME}</Tag>,
+            },
+            { title: '形态', width: 70, render: (_, r) => <Tag>{KIND_LABEL[r.kind] ?? r.kind}</Tag> },
             { title: '上游', dataIndex: 'upstream', ellipsis: true, render: (v: string) => v || '—' },
             {
               title: '可见性',
-              width: 170,
+              width: 150,
               render: (_, r) => {
                 const emptyAcl =
                   r.visibility === 'restricted' && r.allowGroupIds.length === 0 && r.allowUserIds.length === 0;
@@ -728,10 +761,10 @@ function AppsTab(): ReactNode {
                 );
               },
             },
-            { title: '健康', width: 90, render: (_, r) => dot(r.healthState) },
+            { title: '健康', width: 85, render: (_, r) => dot(r.healthState) },
             {
               title: '操作',
-              width: 230,
+              width: 220,
               render: (_, r) => (
                 <Space size="small" wrap>
                   {r.kind === 'upstream' ? <Button size="small" onClick={() => void testApp(r)}>测试</Button> : null}
@@ -750,7 +783,14 @@ function AppsTab(): ReactNode {
                     onClick={() => {
                       setEditing(r);
                       setVisMode(r.visibility);
-                      form.setFieldsValue({ ...r, urlSecret: undefined, html: undefined });
+                      form.setFieldsValue({
+                        ...r,
+                        groupId: r.groupId ?? undefined,
+                        allowedGroupIds: r.allowGroupIds,
+                        allowedUserIds: r.allowUserIds,
+                        urlSecret: undefined,
+                        html: undefined,
+                      });
                       // HTML 托管应用：拉取当前页面代码预填（编辑内容保存即生效）
                       if (r.kind === 'html') {
                         void api<{ html: string }>(`/api/admin/apps/${r.id}/html`)
@@ -768,6 +808,7 @@ function AppsTab(): ReactNode {
                       await api(`/api/admin/apps/${r.id}`, { method: 'DELETE' });
                       message.success('已删除');
                       void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+                      void qc.invalidateQueries({ queryKey: ['admin-app-groups'] });
                       void qc.invalidateQueries({ queryKey: ['apps'] });
                     }}
                   >
@@ -782,6 +823,10 @@ function AppsTab(): ReactNode {
           <div key={k} style={{ color: 'var(--aap-text-secondary)', fontSize: 12, marginTop: 4 }}>{v}</div>
         ))}
       </Card>
+
+      <AppGroupsCard apps={appsQ.data?.apps ?? []} />
+
+      <SettingsForm groups={['首页展示与可见性']} />
 
       <AppEnvModal appId={envApp?.id ?? ''} appName={envApp?.name ?? ''} open={envApp != null} onClose={() => setEnvApp(null)} />
 
@@ -904,6 +949,9 @@ function AppsTab(): ReactNode {
 
           {creating !== 'package' || pkgFile ? (
             <>
+              <Form.Item name="groupId" label="应用分组" extra="用于门户首页分类展示；留空则归入「默认分组」">
+                <Select allowClear placeholder={DEFAULT_APP_GROUP_NAME} options={appGroupOptions} />
+              </Form.Item>
               <Form.Item name="visibility" label="可见性" initialValue={visMode} extra="指定分组与账号：命中任一即可见；分组可当订阅等级用">
                 <Select options={VIS_OPTIONS} onChange={(v) => setVisMode(String(v))} />
               </Form.Item>
@@ -959,6 +1007,264 @@ function AppsTab(): ReactNode {
         }}
       />
     </Space>
+  );
+}
+
+// ---------- 应用分组管理（首页分类展示） ----------
+
+interface AppGroupTableRow {
+  key: string;
+  id: number | null;
+  name: string;
+  sort: number | null;
+  appCount: number;
+  isDefault?: boolean;
+}
+
+function AppGroupsCard({ apps }: { apps: AdminApp[] }): ReactNode {
+  const qc = useQueryClient();
+  const appGroupsQ = useQuery({
+    queryKey: ['admin-app-groups'],
+    queryFn: () =>
+      api<{ defaultGroupName: string; defaultGroupAppCount: number; groups: AppGroupRow[] }>('/api/admin/app-groups'),
+  });
+  const [groupForm] = Form.useForm();
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<AppGroupRow | null>(null);
+  const [savingGroup, setSavingGroup] = useState(false);
+
+  const [assignGroup, setAssignGroup] = useState<AppGroupRow | null>(null);
+  const [assignAppIds, setAssignAppIds] = useState<string[]>([]);
+  const [savingAssign, setSavingAssign] = useState(false);
+
+  function invalidateAll(): void {
+    void qc.invalidateQueries({ queryKey: ['admin-app-groups'] });
+    void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+    void qc.invalidateQueries({ queryKey: ['apps'] });
+  }
+
+  const rows: AppGroupTableRow[] = [
+    ...(appGroupsQ.data?.groups ?? []).map((g) => ({
+      key: `grp-${g.id}`,
+      id: g.id,
+      name: g.name,
+      sort: g.sort,
+      appCount: g.appCount,
+      isDefault: false,
+    })),
+    {
+      key: 'default',
+      id: null,
+      name: appGroupsQ.data?.defaultGroupName ?? DEFAULT_APP_GROUP_NAME,
+      sort: null,
+      appCount: appGroupsQ.data?.defaultGroupAppCount ?? 0,
+      isDefault: true,
+    },
+  ];
+
+  const appOptions = [...apps]
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base', numeric: true }))
+    .map((a) => ({
+      value: a.id,
+      label:
+        a.groupId && a.groupId !== assignGroup?.id
+          ? `${a.name}（${a.id} · 当前：${a.groupName}）`
+          : `${a.name}（${a.id}）`,
+    }));
+
+  async function saveGroup(values: { name: string; sort?: number }): Promise<void> {
+    setSavingGroup(true);
+    try {
+      if (editingGroup) {
+        await api(`/api/admin/app-groups/${editingGroup.id}`, {
+          method: 'PUT',
+          json: { name: values.name, sort: values.sort ?? 0 },
+        });
+        message.success('分组已更新');
+      } else {
+        await api('/api/admin/app-groups', {
+          method: 'POST',
+          json: { name: values.name, sort: values.sort ?? 0 },
+        });
+        message.success('分组已创建');
+      }
+      setModalOpen(false);
+      setEditingGroup(null);
+      groupForm.resetFields();
+      invalidateAll();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setSavingGroup(false);
+    }
+  }
+
+  return (
+    <Card
+      size="small"
+      title="应用分组管理"
+      extra={
+        <Button
+          size="small"
+          type="primary"
+          onClick={() => {
+            setEditingGroup(null);
+            groupForm.resetFields();
+            groupForm.setFieldsValue({ name: '', sort: 0 });
+            setModalOpen(true);
+          }}
+        >
+          新建分组
+        </Button>
+      }
+    >
+      <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0, marginBottom: 10 }}>
+        门户首页将按此处配置的应用分组分类展示（排序值小的分组靠前，同组内应用按字母序排列）；未归入自定义分组的应用统一归属「{DEFAULT_APP_GROUP_NAME}」。
+      </Typography.Paragraph>
+      <Table<AppGroupTableRow>
+        rowKey="key"
+        size="small"
+        pagination={false}
+        loading={appGroupsQ.isLoading}
+        dataSource={rows}
+        columns={[
+          {
+            title: '分组名称',
+            dataIndex: 'name',
+            render: (v: string, r) => (
+              <Space size={6}>
+                <span>{v}</span>
+                {r.isDefault ? <Tag bordered={false} style={{ fontSize: 11 }}>内置默认</Tag> : null}
+              </Space>
+            ),
+          },
+          {
+            title: '排序权重',
+            width: 110,
+            render: (_, r) => (r.isDefault ? <Typography.Text type="secondary">末尾</Typography.Text> : r.sort ?? 0),
+          },
+          { title: '应用数', dataIndex: 'appCount', width: 90 },
+          {
+            title: '操作',
+            width: 210,
+            render: (_, r) =>
+              r.isDefault || r.id === null ? (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>未分组应用自动归属</Typography.Text>
+              ) : (
+                <Space size="small">
+                  <Button
+                    size="small"
+                    onClick={async () => {
+                      try {
+                        const res = await api<{ appIds: string[] }>(`/api/admin/app-groups/${r.id}/apps`);
+                        setAssignAppIds(res.appIds);
+                        setAssignGroup({ id: r.id!, name: r.name, sort: r.sort ?? 0, appCount: r.appCount });
+                      } catch (err) {
+                        message.error(err instanceof Error ? err.message : '加载失败');
+                      }
+                    }}
+                  >
+                    分配应用
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      const g = { id: r.id!, name: r.name, sort: r.sort ?? 0, appCount: r.appCount };
+                      setEditingGroup(g);
+                      groupForm.setFieldsValue({ name: g.name, sort: g.sort });
+                      setModalOpen(true);
+                    }}
+                  >
+                    编辑
+                  </Button>
+                  <Popconfirm
+                    title={`删除分组「${r.name}」？`}
+                    description={`该分组内的应用将自动回到「${DEFAULT_APP_GROUP_NAME}」。`}
+                    onConfirm={async () => {
+                      try {
+                        await api(`/api/admin/app-groups/${r.id}`, { method: 'DELETE' });
+                        message.success('分组已删除');
+                        invalidateAll();
+                      } catch (err) {
+                        message.error(err instanceof Error ? err.message : '删除失败');
+                      }
+                    }}
+                  >
+                    <Button size="small" danger>删除</Button>
+                  </Popconfirm>
+                </Space>
+              ),
+          },
+        ]}
+      />
+
+      <Modal
+        title={editingGroup ? `编辑应用分组：${editingGroup.name}` : '新建应用分组'}
+        open={modalOpen}
+        onCancel={() => {
+          setModalOpen(false);
+          setEditingGroup(null);
+        }}
+        footer={null}
+        destroyOnClose
+      >
+        <Form form={groupForm} layout="vertical" onFinish={(v) => void saveGroup(v as { name: string; sort?: number })}>
+          <Form.Item
+            name="name"
+            label="分组名称"
+            rules={[{ required: true, message: '请输入分组名称' }]}
+            extra="显示在门户首页作为分类标题"
+          >
+            <Input maxLength={64} placeholder="如：AI 助手、研发工具、办公效率" />
+          </Form.Item>
+          <Form.Item name="sort" label="排序权重" initialValue={0} extra="数值越小在首页越靠前，同权重按名称字母序">
+            <InputNumber style={{ width: '100%' }} min={-9999} max={9999} />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" block loading={savingGroup}>
+            {editingGroup ? '保存' : '创建'}
+          </Button>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`分配应用：${assignGroup?.name ?? ''}`}
+        open={Boolean(assignGroup)}
+        onCancel={() => setAssignGroup(null)}
+        confirmLoading={savingAssign}
+        okText="保存分配"
+        onOk={async () => {
+          if (!assignGroup) return;
+          setSavingAssign(true);
+          try {
+            await api(`/api/admin/app-groups/${assignGroup.id}`, {
+              method: 'PUT',
+              json: { appIds: assignAppIds },
+            });
+            message.success('分组应用已更新');
+            setAssignGroup(null);
+            invalidateAll();
+          } catch (err) {
+            message.error(err instanceof Error ? err.message : '保存失败');
+          } finally {
+            setSavingAssign(false);
+          }
+        }}
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
+          选择归属该分组的应用；若应用当前位于其他分组，保存后将迁移至本组；取消勾选的应用将退回「{DEFAULT_APP_GROUP_NAME}」。
+        </Typography.Paragraph>
+        <Select
+          mode="multiple"
+          style={{ width: '100%' }}
+          showSearch
+          optionFilterProp="label"
+          placeholder="搜索并选择应用"
+          value={assignAppIds}
+          onChange={(v) => setAssignAppIds(v as string[])}
+          options={appOptions}
+        />
+      </Modal>
+    </Card>
   );
 }
 
@@ -2450,6 +2756,7 @@ function ReviewCard(): ReactNode {
   function invalidate(): void {
     void qc.invalidateQueries({ queryKey: ['review-pending'] });
     void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+    void qc.invalidateQueries({ queryKey: ['admin-app-groups'] });
     void qc.invalidateQueries({ queryKey: ['apps'] });
   }
 

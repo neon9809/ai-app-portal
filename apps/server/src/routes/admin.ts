@@ -222,7 +222,11 @@ adminRouter.put(
     const keys = Object.keys(body);
     for (const key of keys) {
       if (!SETTING_DEFS[key]) throw new HttpError(400, 'UNKNOWN_SETTING', `未知配置项: ${key}`);
-      updateSettingFromAdmin(key, String(body[key] ?? ''));
+      const val = String(body[key] ?? '');
+      if (key === 'GUEST_APP_VISIBILITY' && val !== 'all' && val !== 'public_only') {
+        throw new HttpError(400, 'INVALID_SETTING', '未登录访客可见范围必须是 all 或 public_only');
+      }
+      updateSettingFromAdmin(key, val);
     }
     // 轮换身份签名密钥后，passUser 沙箱 env 里还是旧密钥（spawn 时定格）：
     // 全部停掉，下次访问以新密钥重新拉起

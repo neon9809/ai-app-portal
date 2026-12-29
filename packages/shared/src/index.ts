@@ -72,6 +72,9 @@ export interface BrandingInfo {
 /** 注册开关三档：closed 关闭 / open 开放 / invite 开放+邀请码 */
 export type RegistrationMode = 'closed' | 'open' | 'invite';
 
+/** 未登录访客在门户首页可见的应用范围（私有应用始终隐藏） */
+export type GuestAppVisibility = 'all' | 'public_only';
+
 /** 门户公共引导信息（未登录可读） */
 export interface PortalBootstrap {
   branding: BrandingInfo;
@@ -87,6 +90,11 @@ export interface PortalBootstrap {
   auth?: {
     passkeyLoginEnabled: boolean;
   };
+  /** 门户首页展示与可见性配置 */
+  portal?: {
+    guestAppVisibility: GuestAppVisibility;
+    showVisibilityBadge: boolean;
+  };
 }
 
 // ---------- 应用（B4 / 门户卡片墙） ----------
@@ -94,13 +102,31 @@ export interface PortalBootstrap {
 export type AppVisibility = 'public' | 'login' | 'restricted' | 'private';
 export type AppStatus = 'ok' | 'down' | 'unknown';
 
+/** 内置默认应用分组名（未分配自定义分组的应用统一归属此组） */
+export const DEFAULT_APP_GROUP_NAME = '默认分组';
+
+/** 应用分组信息（门户首页分类展示） */
+export interface AppGroupInfo {
+  id: number;
+  name: string;
+  sort: number;
+  appCount?: number;
+}
+
 /** 卡片墙 / 列表用的应用公开视图（不含 upstream/urlSecret 等敏感字段） */
 export interface AppCard {
   id: string;
   name: string;
   description: string;
   icon: string | null;
+  /** 展示分组名（已分配自定义分组为分组名，未分配为「默认分组」） */
   category: string;
+  /** 所属应用分组 ID（null 表示内置默认分组） */
+  groupId: number | null;
+  /** 所属应用分组名称（默认分组为「默认分组」） */
+  groupName: string;
+  /** 分组排序值（默认分组为 null） */
+  groupSort: number | null;
   visibility: AppVisibility;
   /** 当前用户是否可访问（服务端按会话计算） */
   accessible: boolean;
@@ -109,6 +135,17 @@ export interface AppCard {
   /** 应用形态（python 包的执行入口区分） */
   kind?: 'upstream' | 'html' | 'package';
   runtimeMode?: 'invoked' | 'persistent' | null;
+}
+
+/** GET /api/apps 门户卡片墙响应契约 */
+export interface AppsListResponse {
+  apps: AppCard[];
+  /** 已配置的自定义应用分组（按 sort 升序、名称字母序） */
+  groups: AppGroupInfo[];
+  /** 当前登录用户置顶的应用 ID（按置顶顺序；未登录为空） */
+  pinnedAppIds: string[];
+  /** 当前登录用户最近使用的应用 ID（按最近使用倒序；未登录为空） */
+  recentAppIds: string[];
 }
 
 // ---------- 常量 ----------

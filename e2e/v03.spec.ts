@@ -88,11 +88,12 @@ test('v0.3 MCP 直推发布（默认私有）→ 版本更新 → 个人中心�
   const anon = await fetch(`${PORTAL}/app/e2e-mcp-notes/`, { redirect: 'manual' });
   expect([302, 401, 403]).toContain(anon.status);
 
-  // 本人访问直达 v1（普通用户包经 G1 iframe 沙箱渲染，外壳带门户悬浮条）
+  // 本人访问直达 v1（普通用户包经 G1 iframe 沙箱渲染，外壳带门户悬浮球，点击展开胶囊条）
   await page.goto('/app/e2e-mcp-notes/');
   const sandboxAttr = await page.locator('iframe').first().getAttribute('sandbox');
   expect(sandboxAttr ?? '').toContain('allow-scripts');
   expect(sandboxAttr ?? '').not.toContain('allow-same-origin');
+  await page.locator('#aap-chrome-ball').click();
   await expect(page.getByRole('button', { name: /切换应用/ })).toBeVisible();
   await expect(page.frameLocator('iframe').first().locator('#mcp-ver')).toHaveText('MCP-RELEASE-V1');
 
@@ -148,6 +149,8 @@ test('v0.3 MCP 直推发布（默认私有）→ 版本更新 → 个人中心�
   await expect(page.frameLocator('iframe').first().locator('#mcp-ver')).toHaveText('MCP-RELEASE-V1');
 });
 
+let v03AdminCookies: Array<{ name: string; value: string; domain: string; path: string }> = [];
+
 /** v0.3 验收主链路②：管理后台 SQLite VACUUM INTO 在线热备（创建 → 下载校验 zip → 删除） */
 test('v0.3 管理后台在线热备：创建快照 → 下载校验 → 删除', async ({ page }) => {
   const totpInfo = readV03AdminTotp();
@@ -164,6 +167,12 @@ test('v0.3 管理后台在线热备：创建快照 → 下载校验 → 删除',
   await page.getByPlaceholder('6 位验证码或恢复码 xxxx-xxxx').fill(code);
   await page.getByRole('button', { name: /^验\s*证$/ }).click();
   await page.waitForURL(`${PORTAL}/`);
+  v03AdminCookies = (await page.context().cookies()).map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path,
+  }));
 
   await page.getByRole('button', { name: /^管\s*理$/ }).click();
   await page.getByRole('tab', { name: '数据备份' }).click();
@@ -191,4 +200,113 @@ test('v0.3 管理后台在线热备：创建快照 → 下载校验 → 删除',
   await page.locator('.ant-popconfirm button.ant-btn-primary').click();
   await expect(page.getByText('已删除')).toBeVisible();
   await expect(page.locator('code', { hasText: filename })).toHaveCount(0);
+});
+
+/** v0.3 验收主链路③：应用分组管理、首页字母序/置顶与最近使用区、访客可见性与卡片权限标记开关 */
+test('首页分组管理 + 置顶/最近使用区 + 访客仅公开与卡片标记开关', async ({ page, browser }) => {
+  test.skip(v03AdminCookies.length === 0, '依赖链路②建立的管理员会话');
+  await page.context().addCookies(v03AdminCookies);
+
+  // 通过管理员 API 准备两个测试 HTML 应用（一个需登录、一个公开）
+  const c1 = await page.request.post('/api/admin/apps/html', {
+    headers: { origin: PORTAL },
+    data: {
+      id: 'e2e-login-tool',
+      name: 'Alpha 登录工具',
+      description: '仅登录可见',
+      html: '<!doctype html><html><body>LOGIN-TOOL</body></html>',
+      visibility: 'login',
+    },
+  });
+  expect(c1.status()).toBe(200);
+
+  const c2 = await page.request.post('/api/admin/apps/html', {
+    headers: { origin: PORTAL },
+    data: {
+      id: 'e2e-pub-tool',
+      name: 'Beta 公开工具',
+      description: '访客公开可用',
+      html: '<!doctype html><html><body>PUB-TOOL</body></html>',
+      visibility: 'public',
+    },
+  });
+  expect(c2.status()).toBe(200);
+
+  // 1. 管理后台 → 应用管理 → 新建应用分组并分配应用
+  await page.goto('/admin');
+  await page.getByRole('tab', { name: '应用管理' }).click();
+  const groupCard = page.locator('.ant-card', { hasText: '应用分组管理' }).first();
+  await expect(groupCard).toBeVisible();
+  await groupCard.getByRole('button', { name: '新建分组' }).click();
+
+  const createModal = page.locator('.ant-modal-content', { hasText: '新建应用分组' });
+  await createModal.getByPlaceholder('如：AI 助手、研发工具、办公效率').fill('效率工具');
+  await createModal.getByRole('button', { name: /^创\s*建$/ }).click();
+  await expect(page.getByText('分组已创建')).toBeVisible();
+
+  const effRow = groupCard.locator('tr', { hasText: '效率工具' });
+  await expect(effRow).toBeVisible();
+  await effRow.getByRole('button', { name: '分配应用' }).click();
+
+  const assignModal = page.locator('.ant-modal-content', { hasText: '分配应用：效率工具' });
+  await assignModal.locator('.ant-select-selector').click();
+  await page.locator('.ant-select-item-option', { hasText: 'Beta 公开工具' }).click();
+  await page.keyboard.press('Escape');
+  await assignModal.getByRole('button', { name: '保存分配' }).click();
+  await expect(page.getByText('分组应用已更新')).toBeVisible();
+
+  // 2. 回到首页验证分组展示 + 置顶区 + 最近使用回落
+  await page.goto('/');
+  await expect(page.locator('h3', { hasText: '效率工具' })).toBeVisible();
+  await expect(page.locator('h3', { hasText: '默认分组' })).toBeVisible();
+
+  // 点击置顶按钮 → 顶部出现「置顶应用」区
+  await page.getByRole('button', { name: '置顶 Beta 公开工具' }).first().click();
+  const pinnedSec = page.getByTestId('pinned-section');
+  await expect(pinnedSec).toBeVisible();
+  await expect(pinnedSec.getByText('Beta 公开工具')).toBeVisible();
+
+  // 取消置顶后访问演示应用 → 回到首页自动显示「最近使用」区
+  await pinnedSec.getByRole('button', { name: '取消置顶 Beta 公开工具' }).click();
+  await expect(pinnedSec).toHaveCount(0);
+
+  await page.goto('/app/demo/');
+  await expect(page.locator('#upstream-marker')).toHaveText('DEMO-UPSTREAM-OK');
+  await page.goto('/');
+  const recentSec = page.getByTestId('recent-section');
+  await expect(recentSec).toBeVisible();
+  await expect(recentSec.getByText('演示应用')).toBeVisible();
+
+  // 3. 在管理后台切换：访客仅见公开应用 + 隐藏卡片权限标记
+  await page.goto('/admin');
+  await page.getByRole('tab', { name: '应用管理' }).click();
+  const visForm = page.locator('form', { hasText: '首页展示与可见性' }).first();
+  await expect(visForm).toBeVisible();
+  await visForm.locator('.ant-select-selector').click();
+  await page.locator('.ant-select-item-option', { hasText: '仅公开应用' }).click();
+  const badgeSwitch = visForm.locator('.ant-switch').first();
+  if ((await badgeSwitch.getAttribute('class'))?.includes('ant-switch-checked')) {
+    await badgeSwitch.click();
+  }
+  await visForm.getByRole('button', { name: /保存/ }).click();
+  await expect(page.getByText('已保存并即时生效')).toBeVisible();
+
+  // 4. 未登录访客打开首页：只见公开应用、无权限标记 Tag、无置顶/最近区
+  const guestCtx = await browser.newContext({ baseURL: PORTAL, locale: 'zh-CN' });
+  const guestPage = await guestCtx.newPage();
+  await guestPage.goto('/');
+  await expect(guestPage.getByText('Beta 公开工具')).toBeVisible();
+  await expect(guestPage.getByText('演示应用')).toBeVisible();
+  await expect(guestPage.getByText('Alpha 登录工具')).toHaveCount(0);
+  await expect(guestPage.getByText('E2E MCP 笔记')).toHaveCount(0);
+  await expect(guestPage.locator('.ant-tag')).toHaveCount(0);
+  await expect(guestPage.getByTestId('pinned-section')).toHaveCount(0);
+  await expect(guestPage.getByTestId('recent-section')).toHaveCount(0);
+  await guestCtx.close();
+
+  // 还原默认设置，避免影响后续测试
+  await page.request.put('/api/admin/settings', {
+    headers: { origin: PORTAL },
+    data: { GUEST_APP_VISIBILITY: 'all', SHOW_APP_VISIBILITY_BADGE: 'true' },
+  });
 });

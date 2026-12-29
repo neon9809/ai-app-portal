@@ -29,6 +29,7 @@ import {
 import { audit } from '../lib/audit.js';
 import { encryptSecret, decryptSecret } from '../lib/cryptoSecrets.js';
 import { missingRequiredEnv } from '../lib/appEnv.js';
+import { recordRecentAppUse, resolveAppGroupInput } from '../lib/appGroups.js';
 import { getSettingInt } from '../lib/settings.js';
 import { appEnvVars } from '../db/schema.js';
 
@@ -66,6 +67,9 @@ appsRunRouter.get(
     const app = loadApp(String(req.params.id));
     if (!app || !app.enabled || !canAccess(app, req.user ?? null)) {
       throw new HttpError(404, 'APP_NOT_FOUND', '应用不存在或不可访问');
+    }
+    if (req.user && req.user.authState === 'full') {
+      recordRecentAppUse(req.user.id, app.id);
     }
     let inputSchema: unknown = null;
     if (app.inputSchema) {
@@ -111,6 +115,7 @@ appsRunRouter.post(
     const entry = manifest.entry || 'mod.py';
     const input = (req.body ?? {}) as { input?: unknown };
     const userId = req.user!.id;
+    recordRecentAppUse(userId, app.id);
 
     // 必填环境变量未配置 → 明确报错（而不是让包在运行时莫名拿不到配置）
     const missing = missingRequiredEnv(app.id);
@@ -488,6 +493,7 @@ appsRunRouter.post(
   h(async (req, res) => {
     const body = (req.body ?? {}) as {
       visibility?: string;
+      groupId?: number | null;
       allowGroupIds?: number[];
       allowUserIds?: number[];
       allowedGroupIds?: number[];
@@ -500,6 +506,13 @@ appsRunRouter.post(
       throw new HttpError(400, 'INVALID_VISIBILITY', '访问策略必须是 public/login/restricted/private');
     }
     const visibility = body.visibility ?? app.visibility;
+    const groupPatch =
+      body.groupId !== undefined
+        ? (() => {
+            const g = resolveAppGroupInput(body.groupId);
+            return { groupId: g.groupId, category: g.groupName };
+          })()
+        : {};
     const currentAcl = getAcl(id);
     const hasAclPatch =
       body.allowGroupIds !== undefined ||
@@ -522,6 +535,7 @@ appsRunRouter.post(
           reviewNote: null,
           enabled: true,
           visibility,
+          ...groupPatch,
           updatedAt: Date.now(),
         })
         .where(eq(apps.id, id))

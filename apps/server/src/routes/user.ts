@@ -351,6 +351,72 @@ userRouter.delete(
   }),
 );
 
+import { listUserPinnedAppIds, listUserRecentAppIds, pinUserApp, setUserPinnedApps, unpinUserApp } from '../lib/appGroups.js';
+import { findApp, isVisibleInPortal, listApps } from '../gateway/registry.js';
+
+// ---------- 首页置顶应用与最近使用（登录态） ----------
+
+function visibleAppIdSetFor(user: { id: number; role: string; authState: string }): Set<string> {
+  return new Set(
+    listApps()
+      .filter((a) => a.enabled && isVisibleInPortal(a, user))
+      .map((a) => a.id),
+  );
+}
+
+userRouter.get(
+  '/user/pinned-apps',
+  h(async (req, res) => {
+    const u = req.user!;
+    const visible = visibleAppIdSetFor(u);
+    res.json({
+      pinnedAppIds: listUserPinnedAppIds(u.id).filter((id) => visible.has(id)),
+      recentAppIds: listUserRecentAppIds(u.id, 8).filter((id) => visible.has(id)),
+    });
+  }),
+);
+
+userRouter.post(
+  '/user/pinned-apps/:appId',
+  h(async (req, res) => {
+    const u = req.user!;
+    const appId = String(req.params.appId ?? '').trim();
+    const app = findApp(appId);
+    if (!app || !app.enabled || !isVisibleInPortal(app, u)) {
+      throw new HttpError(404, 'APP_NOT_FOUND', '应用不存在或不可见');
+    }
+    const visible = visibleAppIdSetFor(u);
+    const pinnedAppIds = pinUserApp(u.id, appId).filter((id) => visible.has(id));
+    res.json({ ok: true, pinnedAppIds });
+  }),
+);
+
+userRouter.delete(
+  '/user/pinned-apps/:appId',
+  h(async (req, res) => {
+    const u = req.user!;
+    const appId = String(req.params.appId ?? '').trim();
+    const visible = visibleAppIdSetFor(u);
+    const pinnedAppIds = unpinUserApp(u.id, appId).filter((id) => visible.has(id));
+    res.json({ ok: true, pinnedAppIds });
+  }),
+);
+
+userRouter.put(
+  '/user/pinned-apps',
+  h(async (req, res) => {
+    const u = req.user!;
+    const body = (req.body ?? {}) as { appIds?: unknown };
+    if (!Array.isArray(body.appIds)) {
+      throw new HttpError(400, 'INVALID_APP_IDS', 'appIds 必须是数组');
+    }
+    const visible = visibleAppIdSetFor(u);
+    const valid = body.appIds.map((v) => String(v ?? '').trim()).filter((id) => visible.has(id));
+    const pinnedAppIds = setUserPinnedApps(u.id, valid).filter((id) => visible.has(id));
+    res.json({ ok: true, pinnedAppIds });
+  }),
+);
+
 /** 冷静期到期 → 匿名化：删除用户行（级联会话/凭据/MFA），审计保留脱敏记录 */
 registerPurgeTask((now) => {
   const cooldownMs = getSettingInt('DELETION_COOLDOWN_DAYS', 7) * 86_400_000;
