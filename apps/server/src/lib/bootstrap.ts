@@ -110,6 +110,7 @@ export function seedOfficialSigningKey(): void {
       name: process.env.AAP_OFFICIAL_SIGNER_NAME?.trim() || '官方发布',
       publicKey: raw.toString('base64'),
       builtin: true,
+      allowDirectNet: true,
       createdAt: Date.now(),
     })
     .onConflictDoNothing()

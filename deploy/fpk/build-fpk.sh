@@ -88,6 +88,7 @@ build_one() {
   cp "$ROOT/icon_64.png" "$stage/app/ui/images/icon_64.png"
   cp "$ROOT/icon_256.png" "$stage/app/ui/images/icon_256.png"
   chmod 755 "$stage/cmd/"* "$stage/app/server/start.sh" "$stage/app/server/bin/node"
+  [ -f "$stage/app/server/bin/bwrap" ] && chmod 755 "$stage/app/server/bin/bwrap"
 
   # ⑥ 打包：
   #    - 当提供 FPK_KEY + FPK_CERT 且未指定 FPK_NOSIGN=1 时，调用官方 fnpack 产出已签名 .fpk

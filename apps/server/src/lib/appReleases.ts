@@ -23,7 +23,7 @@ import { checkPackageSignature, type SignatureCheck, type SignatureObj } from '.
 import { ensureAutoProvisionedToken } from './llm.js';
 import { encryptSecret } from './cryptoSecrets.js';
 import { audit } from './audit.js';
-import { stopPersistentFor } from './sandbox.js';
+import { canOrdinaryUserUploadPython, stopPersistentFor } from './sandbox.js';
 import { installPyDepsAtDir } from './pydeps.js';
 import {
   appSiteDir,
@@ -385,6 +385,16 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
   const existing = findApp(appId);
   const isAdmin = opts.actorRole === 'admin';
 
+  // Fail-Closed 门禁：非管理员上传/推送 Python 包必须在强隔离生效且管理员开启开关后才放行
+  // （在落盘正式版本目录与 pip 安装依赖之前拦截；纯 HTML 静态包不拉起服务端进程，不受此限）
+  if (manifest.type === 'python' && !isAdmin) {
+    const gate = canOrdinaryUserUploadPython();
+    if (!gate.ok) {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+      throw new HttpError(403, gate.code, gate.message);
+    }
+  }
+
   if (existing) {
     const isOwner = existing.ownerUserId === opts.actorUserId;
     if (opts.channel === 'mcp' ? !isOwner : !isOwner && !isAdmin) {
@@ -410,6 +420,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
           declaredVersion: '0.0.0',
           manifestJson: existing.manifestJson ?? JSON.stringify({ name: appId, display_name: existing.name, version: '0.0.0' }),
           signatureStatus: existing.signatureStatus ?? 'unsigned',
+          signatureKeyId: existing.signatureKeyId ?? null,
           createdBy: existing.ownerUserId ?? null,
           isCurrent: true,
           createdAt: existing.createdAt,
@@ -444,6 +455,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
   });
   const isHtml = manifest.type === 'html';
   const verified = signatureCheck.status === 'verified';
+  const sigKeyId = signatureCheck.keyId ?? null;
 
   if (!existing) {
     const visibility = opts.channel === 'mcp' ? 'private' : (opts.visibility ?? 'private');
@@ -467,6 +479,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
           manifestJson: mergedManifest,
           runtimeMode: isHtml ? null : manifest.runtime,
           signatureStatus: signatureCheck.status,
+          signatureKeyId: sigKeyId,
           reviewStatus,
           enabled: true,
           createdAt: now,
@@ -487,6 +500,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
           declaredVersion: manifest.version,
           manifestJson: mergedManifest,
           signatureStatus: signatureCheck.status,
+          signatureKeyId: sigKeyId,
           createdBy: opts.actorUserId,
           isCurrent: true,
           createdAt: now,
@@ -502,6 +516,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
       version: manifest.version,
       channel: opts.channel,
       signature: signatureCheck.status,
+      ...(sigKeyId ? { signatureKeyId: sigKeyId } : {}),
     });
     return {
       appId,
@@ -535,6 +550,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
           declaredVersion: manifest.version,
           manifestJson: mergedManifest,
           signatureStatus: signatureCheck.status,
+          signatureKeyId: sigKeyId,
           createdBy: opts.actorUserId,
           isCurrent: false,
           createdAt: now,
@@ -558,6 +574,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
       version: manifest.version,
       channel: opts.channel,
       signature: signatureCheck.status,
+      ...(sigKeyId ? { signatureKeyId: sigKeyId } : {}),
     });
     return {
       appId,
@@ -592,6 +609,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
         declaredVersion: manifest.version,
         manifestJson: mergedManifest,
         signatureStatus: signatureCheck.status,
+        signatureKeyId: sigKeyId,
         createdBy: opts.actorUserId,
         isCurrent: false,
         createdAt: now,
@@ -606,6 +624,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
         runtimeMode: isHtml ? null : manifest.runtime,
         manifestJson: mergedManifest,
         signatureStatus: signatureCheck.status,
+        signatureKeyId: sigKeyId,
         reviewStatus: nextReview,
         ...groupPatch,
         ...(opts.channel === 'admin' && opts.visibility ? { visibility: opts.visibility } : {}),
@@ -634,6 +653,7 @@ export async function deployPackageRelease(opts: DeployReleaseOptions): Promise<
     version: manifest.version,
     channel: opts.channel,
     signature: signatureCheck.status,
+    ...(sigKeyId ? { signatureKeyId: sigKeyId } : {}),
   });
   return {
     appId,
@@ -685,6 +705,7 @@ export function activateLatestReleaseOnApprove(appId: string): string | null {
     .set({
       manifestJson: latest.manifestJson,
       signatureStatus: latest.signatureStatus,
+      signatureKeyId: latest.signatureKeyId,
       ...(kind ? { kind, runtimeMode } : {}),
       ...(description !== undefined ? { description } : {}),
       updatedAt: Date.now(),
@@ -711,6 +732,7 @@ export function listAppReleases(appId: string) {
     releaseId: r.releaseId,
     declaredVersion: r.declaredVersion,
     signatureStatus: r.signatureStatus,
+    signatureKeyId: r.signatureKeyId,
     createdBy: r.createdBy,
     isCurrent: r.isCurrent,
     pendingActivation: idx === 0 && !r.isCurrent && app?.reviewStatus === 'pending',
@@ -777,6 +799,7 @@ export function rollbackAppRelease(
       runtimeMode,
       manifestJson: target.manifestJson,
       signatureStatus: target.signatureStatus,
+      signatureKeyId: target.signatureKeyId,
       updatedAt: Date.now(),
     })
     .where(eq(apps.id, appId))

@@ -18,7 +18,7 @@ import { generatePassword } from '../lib/passwords.js';
 import { writeLocalCredentials } from '../lib/bootstrap.js';
 import { listSettingsForAdmin, updateSettingFromAdmin, SETTING_DEFS, getSetting } from '../lib/settings.js';
 import { audit } from '../lib/audit.js';
-import { stopAllPersistent } from '../lib/sandbox.js';
+import { sandboxIsolationStatus, stopAllPersistent } from '../lib/sandbox.js';
 import { createGroup, deleteGroup, groupMemberIds, listGroups, setGroupMembers, updateGroup } from '../lib/groups.js';
 import { status as tlsStatus } from '../gateway/tls.js';
 import { createHotBackup, deleteBackup, listBackups, resolveBackupPath } from '../lib/backup.js';
@@ -226,11 +226,23 @@ adminRouter.put(
       if (key === 'GUEST_APP_VISIBILITY' && val !== 'all' && val !== 'public_only') {
         throw new HttpError(400, 'INVALID_SETTING', '未登录访客可见范围必须是 all 或 public_only');
       }
+      if (key === 'ALLOW_USER_PYTHON_UPLOAD' && ['1', 'true', 'yes', 'on'].includes(val.trim().toLowerCase())) {
+        const iso = sandboxIsolationStatus();
+        if (!iso.active) {
+          throw new HttpError(
+            400,
+            'PYTHON_SANDBOX_UNAVAILABLE',
+            `当前运行环境未启用有效的 bubblewrap 强隔离，无法开启普通用户自传 Python 应用（${iso.reason}）`,
+          );
+        }
+      }
       updateSettingFromAdmin(key, val);
     }
     // 轮换身份签名密钥后，passUser 沙箱 env 里还是旧密钥（spawn 时定格）：
     // 全部停掉，下次访问以新密钥重新拉起
     if (keys.includes('AAP_SIGN_SECRET')) stopAllPersistent();
+    // 关闭普通用户自传 Python 应用后回收已运行的 persistent，确保门禁即时生效
+    if (keys.includes('ALLOW_USER_PYTHON_UPLOAD')) stopAllPersistent();
     audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'config.update', { keys });
     res.json({ ok: true });
   }),
@@ -371,7 +383,7 @@ adminRouter.get('/admin/signing-keys', h(async (_req, res) => {
 }));
 
 adminRouter.post('/admin/signing-keys', h(async (req, res) => {
-  const body = (req.body ?? {}) as { name?: string; publicKey?: string };
+  const body = (req.body ?? {}) as { name?: string; publicKey?: string; allowDirectNet?: boolean };
   let raw: Buffer;
   try {
     raw = Buffer.from(String(body.publicKey ?? ''), 'base64');
@@ -386,6 +398,7 @@ adminRouter.post('/admin/signing-keys', h(async (req, res) => {
     .where(eq(trustedSigningKeys.keyId, keyId))
     .get();
   if (dup) throw new HttpError(409, 'KEY_EXISTS', '该公钥已在信任列表');
+  const allowDirectNet = body.allowDirectNet === true;
   const info = getDb()
     .insert(trustedSigningKeys)
     .values({
@@ -393,11 +406,41 @@ adminRouter.post('/admin/signing-keys', h(async (req, res) => {
       name: String(body.name ?? '').trim().slice(0, 64),
       publicKey: raw.toString('base64'),
       builtin: false,
+      allowDirectNet,
       createdAt: Date.now(),
     })
     .run();
-  audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'signing_key.trusted', { keyId, name: body.name });
-  res.json({ ok: true, id: Number(info.lastInsertRowid), keyId });
+  audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'signing_key.trusted', {
+    keyId,
+    name: body.name,
+    allowDirectNet,
+  });
+  res.json({ ok: true, id: Number(info.lastInsertRowid), keyId, allowDirectNet });
+}));
+
+adminRouter.put('/admin/signing-keys/:id', h(async (req, res) => {
+  const row = getDb()
+    .select()
+    .from(trustedSigningKeys)
+    .where(eq(trustedSigningKeys.id, Number(req.params.id)))
+    .get();
+  if (!row) throw new HttpError(404, 'KEY_NOT_FOUND', '公钥不存在');
+  const body = (req.body ?? {}) as { name?: string; allowDirectNet?: boolean };
+  const patch: Partial<typeof trustedSigningKeys.$inferInsert> = {};
+  if (body.name !== undefined) patch.name = String(body.name).trim().slice(0, 64);
+  if (body.allowDirectNet !== undefined) patch.allowDirectNet = Boolean(body.allowDirectNet);
+  if (Object.keys(patch).length > 0) {
+    getDb().update(trustedSigningKeys).set(patch).where(eq(trustedSigningKeys.id, row.id)).run();
+    if (body.allowDirectNet !== undefined && Boolean(body.allowDirectNet) !== Boolean(row.allowDirectNet)) {
+      // 变更公钥直连网络特权资格后回收长驻进程，防止已运行进程沿用旧直连白名单
+      stopAllPersistent();
+    }
+    audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'signing_key.updated', {
+      keyId: row.keyId,
+      ...patch,
+    });
+  }
+  res.json({ ok: true });
 }));
 
 adminRouter.delete('/admin/signing-keys/:id', h(async (req, res) => {
@@ -409,6 +452,8 @@ adminRouter.delete('/admin/signing-keys/:id', h(async (req, res) => {
   if (!row) throw new HttpError(404, 'KEY_NOT_FOUND', '公钥不存在');
   if (row.builtin) throw new HttpError(400, 'BUILTIN_KEY', '内置信任公钥不可删除（可通过移除 AAP_OFFICIAL_SIGN_PUBKEY 环境变量并重建数据）');
   getDb().delete(trustedSigningKeys).where(eq(trustedSigningKeys.id, row.id)).run();
+  // 吊销信任公钥后立即回收长驻沙箱进程，确保依赖该公钥的直连特权即时失效
+  stopAllPersistent();
   audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'signing_key.removed', { keyId: row.keyId });
   res.json({ ok: true });
 }));
@@ -441,6 +486,7 @@ adminRouter.get(
       // 服务版本与运行时长仅管理员可见（匿名 /api/health 已收敛为仅 ok）
       releaseVersion: AAP_VERSION,
       uptimeSec: Math.round(process.uptime()),
+      sandboxIsolation: sandboxIsolationStatus(),
       checklist: {
         adminPasswordChanged: admins.length > 0,
         adminMfaEnabled: Boolean(me?.mfaEnabled),

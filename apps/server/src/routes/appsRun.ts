@@ -17,7 +17,7 @@ import { appRuns, apps } from '../db/schema.js';
 import { HttpError, h } from '../lib/httpError.js';
 import { requireAdmin, requireAuth } from '../lib/auth.js';
 import { canAccess, getAcl, setAcl } from '../gateway/registry.js';
-import { loopbackPlatformPort, runInvoked, stopPersistentFor } from '../lib/sandbox.js';
+import { canRunPythonApp, loopbackPlatformPort, runInvoked, stopPersistentFor } from '../lib/sandbox.js';
 import { config } from '../config/index.js';
 import { parseEnvSpec, type ManifestEnvVar } from '../gateway/staticApp.js';
 import {
@@ -105,6 +105,10 @@ appsRunRouter.post(
     }
     if (app.runtimeMode !== 'invoked') {
       throw new HttpError(400, 'NOT_INVOKED', '该应用为持久服务，请经 /app/<id>/ 访问');
+    }
+    const runGate = canRunPythonApp(app);
+    if (!runGate.ok) {
+      throw new HttpError(403, runGate.code, runGate.message);
     }
     let manifest: { entry?: string } = {};
     try {
@@ -414,6 +418,7 @@ appsRunRouter.get(
         reviewStatus: r.reviewStatus,
         reviewNote: r.reviewNote,
         signatureStatus: r.signatureStatus,
+        signatureKeyId: r.signatureKeyId,
         enabled: r.enabled,
         updatedAt: r.updatedAt,
       })),
@@ -473,8 +478,12 @@ appsRunRouter.get(
           id: r.id,
           name: r.name,
           description: r.description,
+          kind: r.kind,
+          runtimeMode: r.runtimeMode,
           ownerUserId: r.ownerUserId,
           visibility: r.visibility,
+          signatureStatus: r.signatureStatus,
+          signatureKeyId: r.signatureKeyId,
           allowGroupIds: acl.allowGroupIds,
           allowUserIds: acl.allowUserIds,
           manifest: safeParse(r.manifestJson),

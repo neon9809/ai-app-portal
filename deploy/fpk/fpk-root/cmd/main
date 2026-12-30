@@ -44,13 +44,17 @@ status_app() {
 start_app() {
   if status_app; then return 0; fi
   local port="${wizard_port:-8080}"
+  local host="0.0.0.0"
+  case "${wizard_enable_ipv6:-false}" in
+    true|TRUE|1|yes|YES|on|ON) host="::" ;;
+  esac
   mkdir -p "$TRIM_PKGVAR"
   local log_lines_before=0
   if [ -f "$LOG_FILE" ]; then
     log_lines_before="$(wc -l < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]')"
     log_lines_before="${log_lines_before:-0}"
   fi
-  log_msg "Starting $APP_NAME $TRIM_APPVER (port=$port)"
+  log_msg "Starting $APP_NAME $TRIM_APPVER (host=$host port=$port ipv6=${wizard_enable_ipv6:-false})"
   if [ ! -x "$APP_DIR/bin/node" ]; then
     echo "应用文件缺失：$APP_DIR/bin/node" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
     exit 1
@@ -61,10 +65,10 @@ start_app() {
   # 双入口并存：
   #   1. 飞牛统一网关：SOCKET_PATH=${TRIM_APPDEST}/app.sock + GATEWAY_PREFIX=/app/ai-app-portal
   #      （桌面图标经 fnOS 统一网关同源 iframe 打开，Cookie 自动隔离在 /app/ai-app-portal）
-  #   2. 独立 TCP 端口：PORT=${wizard_port:-8080}（局域网直连 / MCP 编码 Agent / ACME HTTPS）
+  #   2. 独立 TCP 端口：HOST=${host}（默认 0.0.0.0 纯 IPv4，仅向导显式开启 IPv6 时切为 ::）+ PORT=${wizard_port:-8080}
   # wizard_admin_password：安装向导自设的初始管理员密码；留空时服务端随机生成
   #   并写数据目录 admin-credentials.txt（两种方式首次登录均强制改密+绑 MFA）
-  PORT="$port" DATA_DIR="$TRIM_PKGVAR" PYTHON_BIN="$PYTHON_BIN" NODE_ENV=production \
+  HOST="$host" PORT="$port" DATA_DIR="$TRIM_PKGVAR" PYTHON_BIN="$PYTHON_BIN" NODE_ENV=production \
     GATEWAY_PREFIX="/app/ai-app-portal" \
     SOCKET_PATH="$SOCK_FILE" \
     ADMIN_INITIAL_PASSWORD="${wizard_admin_password:-}" \

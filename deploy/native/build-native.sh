@@ -55,6 +55,9 @@ echo "⑤ 组装包"
 BUNDLE="$DIST/ai-app-portal-native_${VER}_linux_$ARCH"
 rm -rf "$BUNDLE" && mkdir -p "$BUNDLE/bin"
 cp "$DIST/node-$ARCH" "$BUNDLE/bin/node" && chmod +x "$BUNDLE/bin/node"
+if [ -f "$DIST/out-$ARCH/bwrap" ]; then
+  cp "$DIST/out-$ARCH/bwrap" "$BUNDLE/bin/bwrap" && chmod +x "$BUNDLE/bin/bwrap"
+fi
 cp -R "$DIST/out-$ARCH/out/node_modules" "$BUNDLE/node_modules"
 cp "$DIST/out-$ARCH/out/package.json" "$BUNDLE/package.json"
 cp -R "$SRC/apps/server/dist" "$BUNDLE/dist"

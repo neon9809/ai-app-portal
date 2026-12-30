@@ -276,23 +276,105 @@ def main():
 
 
 # ---------- 出站网络守卫 ----------
+def _normalize_host(host):
+    h = str(host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h.startswith("::ffff:"):
+        h = h[7:]
+    return h
+
+
+def _parse_direct_net_allow(raw, getaddrinfo_fn):
+    """解析平台注入的管理员直连白名单（AAP_DIRECT_NET_ALLOW）：
+    支持 '*'、'host:port'、'host:*'、'[ipv6]:port'，逗号/换行/分号分隔。
+    返回 (allow_all: bool, rules: list[tuple[set[str], int | None]])。
+    注意：仅放行 TCP/UDP 网络目标，始终拦截 Unix socket 直连。"""
+    allow_all = False
+    raw_rules = []
+    for token in (raw or "").replace("\n", ",").replace(";", ",").split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if item == "*":
+            allow_all = True
+            continue
+        host = ""
+        port_str = ""
+        if item.startswith("["):
+            end = item.find("]")
+            if end < 0:
+                continue
+            host = _normalize_host(item[1:end])
+            rest = item[end + 1 :]
+            if rest.startswith(":"):
+                port_str = rest[1:]
+        elif ":" in item:
+            host_part, port_str = item.rsplit(":", 1)
+            host = _normalize_host(host_part)
+        else:
+            continue
+        if not host:
+            continue
+        if port_str == "*":
+            port = None
+        else:
+            try:
+                port = int(port_str)
+                if port <= 0 or port > 65535:
+                    continue
+            except ValueError:
+                continue
+        raw_rules.append((host, port))
+
+    rules = []
+    for host, port in raw_rules:
+        hosts = {host}
+        if host == "localhost":
+            hosts.update({"127.0.0.1", "::1"})
+        try:
+            infos = getaddrinfo_fn(host, port or 80, 0, 0)
+            for _fam, _st, _pr, _cn, sa in infos:
+                if isinstance(sa, (tuple, list)) and len(sa) >= 1:
+                    hosts.add(_normalize_host(sa[0]))
+        except Exception:
+            pass
+        rules.append((hosts, port))
+    return allow_all, rules
+
+
 def _install_net_guard():
-    """SDK 出网唯一「受控」通道 = 平台代理（app-develop.skill v0.2 契约）。
-    进程级网络隔离由容器形态（ns/cgroups）保证；在此之前，本守卫在 Python 层
-    拦截绕过 aap.http.fetch 的直连出站：connect 仅放行平台地址（AAP_PLATFORM），
-    其余 TCP 连接（含 Unix socket）直接报错。设置 AAP_NET_GUARD=0 可关闭
-    （aap-dev 本地调试不受影响——开发者自行运行进程时不经过 runner）。
-    注意：这是纵深防御，非硬隔离；恶意代码仍可能经 ctypes 等底层手段绕过。"""
+    """SDK 出网唯一「受控」通道 = 平台代理（app-develop.skill 契约）。
+    在 Python 层拦截绕过 aap.http.fetch 的直连出站（覆盖 connect / connect_ex /
+    sendto / sendmsg）：
+      - 始终放行平台回连地址（AAP_PLATFORM）；
+      - 仅当平台经「管理员显式白名单 + 可信签名校验」注入保留变量
+        AAP_DIRECT_NET_ALLOW 时，按目标 host:port（或 *）放行直连 TCP/WS；
+      - 始终禁止 Unix socket 直连（防止访问宿主机 app.sock 等敏感 socket）。
+    设置 AAP_NET_GUARD=0 仅用于 aap-dev 本地调试；平台保留名策略禁止包声明 AAP_*。"""
     if _env("AAP_NET_GUARD", "1") != "1":
         return
     import socket as _socket
     from urllib.parse import urlparse
 
     plat = urlparse(_env("AAP_PLATFORM", "http://127.0.0.1:8080"))
-    plat_host = (plat.hostname or "").lower()
+    plat_host = _normalize_host(plat.hostname or "")
     plat_port = plat.port or (443 if plat.scheme == "https" else 80)
 
     _real_socket = _socket.socket
+    _real_getaddrinfo = _socket.getaddrinfo
+    allow_all, direct_rules = _parse_direct_net_allow(_env("AAP_DIRECT_NET_ALLOW", ""), _real_getaddrinfo)
+
+    def _is_target_allowed(host, port):
+        nh = _normalize_host(host)
+        if nh == plat_host and port == plat_port:
+            return True
+        if allow_all:
+            return True
+        for hosts, rule_port in direct_rules:
+            if nh in hosts and (rule_port is None or rule_port == port):
+                return True
+        return False
 
     class GuardedSocket(_real_socket):
         @staticmethod
@@ -300,21 +382,39 @@ def _install_net_guard():
             """(host, port)；解析不了返回 (None, None)。"""
             try:
                 if isinstance(address, (tuple, list)) and len(address) >= 2:
-                    return address[0], address[1]
+                    return address[0], int(address[1])
             except Exception:
                 pass
             return None, None
 
-        def connect(self, address):
-            if isinstance(address, str):
+        def _assert_allowed(self, address):
+            if isinstance(address, (str, bytes)):
                 raise RuntimeError("沙箱网络守卫：禁止 Unix socket 直连（出站请用 aap.http.fetch）")
             host, port = self._target(address)
-            if host is not None and str(host).lower() == plat_host and port == plat_port:
-                return super().connect(address)
+            if host is not None and _is_target_allowed(host, port):
+                return
             raise RuntimeError(
-                "沙箱网络守卫：仅允许访问平台（AAP_PLATFORM=%s:%s），出站请使用 aap.http.fetch"
-                % (plat_host, plat_port)
+                "沙箱网络守卫：禁止直连 %s:%s（仅允许访问平台 AAP_PLATFORM=%s:%s 或管理员授权的直连白名单，普通出站请使用 aap.http.fetch）"
+                % (host, port, plat_host, plat_port)
             )
+
+        def connect(self, address):
+            self._assert_allowed(address)
+            return super().connect(address)
+
+        def connect_ex(self, address):
+            self._assert_allowed(address)
+            return super().connect_ex(address)
+
+        def sendto(self, data, *args):
+            if args:
+                self._assert_allowed(args[-1])
+            return super().sendto(data, *args)
+
+        def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+            if address is not None:
+                self._assert_allowed(address)
+            return super().sendmsg(buffers, ancdata, flags, address)
 
     _socket.socket = GuardedSocket
 

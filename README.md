@@ -33,7 +33,7 @@
 ```bash
 pnpm install
 pnpm dev          # server: http://localhost:8080 · web: http://localhost:5173
-pnpm test          # 单元/集成测试（服务端 21 个文件 209 用例）
+pnpm test          # 单元/集成测试（服务端 22 个文件 217 用例）
 pnpm test:e2e      # Playwright 端到端（8 条用例，覆盖 M1 主链路与 v0.3 MCP/回滚/热备/首页分组与可见性，支持连续重入）
 pnpm typecheck     # 全部类型检查
 ```
@@ -52,8 +52,8 @@ pnpm typecheck     # 全部类型检查
 ## 核心能力（当前实现）
 
 - **内置 MCP Server & Agent 一键直推**：原生提供 `/api/mcp`（Streamable HTTP JSON-RPC 2.0 + 步升签发 `aap_pat_*` 个人访问令牌，固定最小作用域 `mcp:publish`），暴露 `get_portal_spec` / `validate_app_package` / `publish_app` / `list_my_apps` 4 个工具与 2 个资源；前端提供 `/agent-publish` 专门页一键复制 MCP 服务器配置与开箱提示词，Agent 发布的包默认严格私有，验收后可一键提审开放给同事
-- **应用网关**：`/app/<id>/` 路径反代（HTML 改写 / `<base>` / fetch+XHR+script 猴补丁 / 路径穿越防御 / SSE 零缓冲），**WebSocket 透传与会话联动实时断连**（HTTP+HTTPS 双通道），passUser 签名身份注入（X-AAP-Identity）
-- **门户托管与多版本隔离**：持久化数据区（`data/appdata/<id>/{app.sqlite,storage}`）与只读版本代码区（`data/appsites/<id>/{current,releases/<relId>}`）物理分离，支持存量应用自动无损迁移、无版本号/重名兜底、全通道（管理/用户/MCP）独立 `.deps/` 依赖安装、已公开应用推新版待审不停服与一键版本回滚；Linux 容器支持 `bubblewrap + prlimit` 文件系统与进程隔离（无 userns/macOS 自动优雅降级）；SQLite `VACUUM INTO` 在线一致性热备（后台面板与 `pnpm --filter @aap/server backup` CLI）
+- **应用网关与默认纯 IPv4 监听**：默认仅监听 IPv4（`HOST=0.0.0.0`，不隐式暴露公网 IPv6 `::`；FPK 安装/设置向导提供默认关闭的 IPv6 开关并明确提示公网暴露风险）；`/app/<id>/` 路径反代（HTML 改写 / `<base>` / fetch+XHR+script 猴补丁 / 路径穿越防御 / SSE 零缓冲），**WebSocket 透传与会话联动实时断连**（HTTP+HTTPS 双通道），passUser 签名身份注入（X-AAP-Identity）
+- **门户托管、强隔离沙箱与双锁直连授权**：持久化数据区（`data/appdata/<id>/{app.sqlite,storage}`）与只读版本代码区（`data/appsites/<id>/{current,releases/<relId>}`）物理分离，支持存量应用自动无损迁移、无版本号/重名兜底、全通道（管理/用户/MCP）独立 `.deps/` 依赖安装、已公开应用推新版待审不停服与一键版本回滚；Linux（Docker 与自包含 `bin/bwrap` 的原生/FPK 包）强制走端到端探针验证的 `bubblewrap + prlimit` 强隔离（门户 `app.db`/`master.key`/其他应用数据物理不可见），并实行 **Fail-Closed 门禁**（强隔离未生效前硬禁普通用户上传/运行 Python 包，强隔离生效后 `ALLOW_USER_PYTHON_UPLOAD` 亦默认关闭由管理员按需开启）；支持**「Ed25519 可信签名公钥直连资格 × 单应用直连白名单 + 运行时实时验签」双锁授权**，在不破坏文件隔离的前提下可控放行内网桥接类可信包；SQLite `VACUUM INTO` 在线一致性热备（后台面板与 `pnpm --filter @aap/server backup` CLI）
 - **LLM 网关**：OpenAI 兼容 `/v1/chat/completions`（流式）+ `/v1/models`；多上游按优先级+权重 failover；网关凭据（SHA-256 存储/可吊销/限流），**能力声明闸**对 `/v1` 直连与沙箱代理双侧强制；用户级+应用级计量（append-only 账本）、余额预检 402、预估事后校正；沙箱调用支持平台默认模型与生成上限；**无归因调用默认拒绝**
 - **账号与安全**：`master.key` 原子创建与 fail-closed 防覆盖；本地账号+注册、MFA（TOTP+Passkey+恢复码+步升认证+升格轮换 Token）、OIDC 单点登录（PKCE + `?next=` 回跳）、后台可选**无感渐进式浏览器自动信任**（1d→7d→30d 阶梯与 15s 多标签并发宽限、退出即连根清除、7 处凭据/角色变更联动全吊销）、可选 Passkey 一键登录、Cookie `Secure` 协议自适应（局域网纯 HTTP 无阻）、移除 `GET /logout` 防 CSRF、前端四态容错与多标签 `BroadcastChannel` 同步
 - **订阅与计费**：功能订阅套餐（开通即入分组、到期自动降级）、额度充值前后端报价统一与 `409 QUOTE_CHANGED` 锁价、**卡券码兑换**、运营面板（订单确认/排行/成本毛利）

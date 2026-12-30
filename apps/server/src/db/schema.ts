@@ -238,6 +238,12 @@ export const apps = sqliteTable('apps', {
   submittedAt: integer('submitted_at'),
   /** 包签名状态（Ed25519 信任链）：verified | untrusted | unsigned | invalid；官方签名免审（G4） */
   signatureStatus: text('signature_status'),
+  /** 当前生效版本的签名公钥 key_id（SHA256:...），用于关联 trusted_signing_keys 核验可信身份与特权资格 */
+  signatureKeyId: text('signature_key_id'),
+  /** 仅管理员可配置的单应用直连网络白名单（逗号/换行分隔 host:port 或 *；默认 null 严禁直连） */
+  sandboxDirectNet: text('sandbox_direct_net'),
+  /** 启用直连网络白名单时是否强制要求可信签名校验（默认 true：需命中带直连资格的信任公钥且实时验签通过） */
+  sandboxDirectNetRequireSig: integer('sandbox_direct_net_require_sig', { mode: 'boolean' }).notNull().default(true),
   inputSchema: text('input_schema'),
   /** 是否向上游注入签名身份头（X-AAP-Identity） */
   passUser: integer('pass_user', { mode: 'boolean' }).notNull().default(false),
@@ -316,6 +322,8 @@ export const trustedSigningKeys = sqliteTable('trusted_signing_keys', {
   /** base64 的 32 字节 Ed25519 公钥 */
   publicKey: text('public_key').notNull(),
   builtin: integer('builtin', { mode: 'boolean' }).notNull().default(false),
+  /** 是否授予此签名公钥「可启用单应用直连网络白名单」的可信身份资格（默认 false；内置官方公钥自动开启，管理员可随时吊销） */
+  allowDirectNet: integer('allow_direct_net', { mode: 'boolean' }).notNull().default(false),
   createdAt: integer('created_at').notNull(),
 });
 
@@ -588,6 +596,7 @@ export const appReleases = sqliteTable(
     declaredVersion: text('declared_version').notNull().default('0.0.0'),
     manifestJson: text('manifest_json').notNull(),
     signatureStatus: text('signature_status'),
+    signatureKeyId: text('signature_key_id'),
     createdBy: integer('created_by'),
     isCurrent: integer('is_current', { mode: 'boolean' }).notNull().default(false),
     createdAt: integer('created_at').notNull(),

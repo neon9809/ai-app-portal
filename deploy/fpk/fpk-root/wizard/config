@@ -15,6 +15,16 @@
           { "required": true, "message": "请填写端口" },
           { "pattern": "^[0-9]+$", "message": "仅数字" }
         ]
+      },
+      {
+        "type": "switch",
+        "field": "wizard_enable_ipv6",
+        "label": "开启 IPv6 端口监听",
+        "initValue": "false"
+      },
+      {
+        "type": "tips",
+        "helpText": "默认仅监听 IPv4（0.0.0.0）。开启IPv6端口后，网页暴露在公网，互联网上的任何访问者都有权查看。"
       }
     ]
   }

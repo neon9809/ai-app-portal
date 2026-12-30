@@ -36,6 +36,7 @@ import { deployPackageRelease } from '../lib/appReleases.js';
 import { missingRequiredEnv } from '../lib/appEnv.js';
 import { audit } from '../lib/audit.js';
 import { HttpError } from '../lib/httpError.js';
+import { canOrdinaryUserUploadPython, sandboxIsolationStatus } from '../lib/sandbox.js';
 
 const require = createRequire(import.meta.url);
 type AdmZipCtor = new () => {
@@ -114,11 +115,18 @@ function portalOrigin(req: Request): string {
 function buildPortalCapabilities() {
   const models = modelCatalog();
   const defModel = resolveDefaultModel();
+  const iso = sandboxIsolationStatus();
   return {
     siteName: getSetting('SITE_NAME') || 'AI应用门户',
     aapVersion: AAP_VERSION,
     availableModels: models,
     defaultModel: defModel,
+    sandboxIsolation: {
+      level: iso.level,
+      active: iso.active,
+      userPythonAllowed: iso.userPythonAllowed,
+      reason: iso.reason,
+    },
     limits: {
       maxPackageBytes: MAX_PACKAGE_BYTES,
       maxZipEntries: MAX_FILES_COUNT,
@@ -346,6 +354,12 @@ async function handleToolCall(
 
       if (sig.status === 'invalid') {
         errors.push(`包签名校验失败：${sig.reason ?? '签名无效'}`);
+      }
+      if (manifest.type === 'python' && user.role !== 'admin') {
+        const gate = canOrdinaryUserUploadPython();
+        if (!gate.ok) {
+          errors.push(`${gate.code}: ${gate.message}`);
+        }
       }
       let mode: 'create' | 'update' | 'conflict' = 'create';
       if (existing) {

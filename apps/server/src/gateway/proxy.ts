@@ -23,7 +23,7 @@ import { allowRequest } from './limiter.js';
 import { sanitizeNextPath } from '@aap/shared';
 import { getSettingBool, getSettingInt } from '../lib/settings.js';
 import { injectChrome, serveHtmlApp, serveSandboxShell, needsIframeSandbox, stripRawPrefix, RAW_SANDBOX_CSP } from './staticApp.js';
-import { ensurePersistent, touchByPort } from '../lib/sandbox.js';
+import { canRunPythonApp, ensurePersistent, touchByPort } from '../lib/sandbox.js';
 import { missingRequiredEnv } from '../lib/appEnv.js';
 import { recordRecentAppUse } from '../lib/appGroups.js';
 import http from 'node:http';
@@ -288,6 +288,11 @@ gatewayRouter.all('/app/:id/*', async (req: Request, res: Response) => {
     if (sandboxed && !inRaw) return serveSandboxShell(res, app.id, sub0, portalBase);
 
     if (app.kind === 'package' && app.runtimeMode === 'persistent') {
+      // Fail-Closed 门禁：普通用户 Python 包在强隔离未生效或管理员关闭自传前禁止拉起
+      const runGate = canRunPythonApp(app);
+      if (!runGate.ok) {
+        return htmlError(res, 403, '应用暂不允许运行', runGate.message);
+      }
       // G2 persistent：拉起长驻沙箱并反代（纳入 B 域门禁/限流/审计）
       // 必填环境变量未配置 → 不拉起，给可操作的错误页（而不是让应用起来后行为异常）
       const missing = missingRequiredEnv(app.id);

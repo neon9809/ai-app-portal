@@ -113,7 +113,9 @@ describe('loadConfig 网关形态字段', () => {
     const plain = loadConfig({ DATA_DIR: './data-y' } as unknown as NodeJS.ProcessEnv);
     expect(plain.gatewayPrefix).toBeNull();
     expect(plain.socketPath).toBeNull();
-    expect(plain.host).toBeNull();
+    expect(plain.host).toBe('0.0.0.0');
+    const ipv6 = loadConfig({ HOST: '::', DATA_DIR: './data-z' } as unknown as NodeJS.ProcessEnv);
+    expect(ipv6.host).toBe('::');
   });
 });
 

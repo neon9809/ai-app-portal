@@ -20,7 +20,7 @@ import { encryptSecret } from '../lib/cryptoSecrets.js';
 import { getSettingBool, getSetting } from '../lib/settings.js';
 import { audit } from '../lib/audit.js';
 import { probeAll } from '../gateway/health.js';
-import { stopPersistentFor } from '../lib/sandbox.js';
+import { evaluateDirectNetPolicy, normalizeDirectNetRules, stopPersistentFor } from '../lib/sandbox.js';
 import { deployPackageRelease } from '../lib/appReleases.js';
 import {
   countDefaultGroupApps,
@@ -54,6 +54,10 @@ interface AppPayload {
   kind?: string;
   /** kind=html 编辑页面内容（PUT 时生效） */
   html?: string;
+  /** 仅管理员可配：kind=package 的直连网络白名单（host:port 或 *） */
+  sandboxDirectNet?: string;
+  /** 仅管理员可配：直连网络白名单是否强制要求可信签名（默认 true） */
+  sandboxDirectNetRequireSig?: boolean;
   allowedGroupIds?: number[];
   allowedUserIds?: number[];
   allowGroupIds?: number[];
@@ -126,7 +130,13 @@ adminAppsRouter.get(
           passUser: a.passUser,
           upstream: a.upstream,
           kind: a.kind,
+          runtimeMode: a.runtimeMode,
           ownerUserId: a.ownerUserId,
+          signatureStatus: a.signatureStatus,
+          signatureKeyId: a.signatureKeyId,
+          sandboxDirectNet: a.sandboxDirectNet ?? '',
+          sandboxDirectNetRequireSig: a.sandboxDirectNetRequireSig !== false,
+          directNetStatus: a.kind === 'package' ? evaluateDirectNetPolicy(a.id) : null,
           hasUrlSecret: Boolean(a.urlSecretEnc),
           enabled: a.enabled,
           sort: a.sort,
@@ -255,6 +265,24 @@ adminAppsRouter.put(
     if (body.enabled !== undefined) patch.enabled = body.enabled;
     if (body.sort !== undefined) patch.sort = body.sort;
 
+    let sandboxPolicyChanged = false;
+    if (body.sandboxDirectNet !== undefined || body.sandboxDirectNetRequireSig !== undefined) {
+      if (existing.kind !== 'package') {
+        throw new HttpError(400, 'NOT_PACKAGE', '直连网络白名单仅对 Python .neon-aap 应用生效');
+      }
+      if (body.sandboxDirectNet !== undefined) {
+        const normalized = normalizeDirectNetRules(body.sandboxDirectNet);
+        const nextVal = normalized || null;
+        if (nextVal !== (existing.sandboxDirectNet ?? null)) sandboxPolicyChanged = true;
+        patch.sandboxDirectNet = nextVal;
+      }
+      if (body.sandboxDirectNetRequireSig !== undefined) {
+        const nextReq = Boolean(body.sandboxDirectNetRequireSig);
+        if (nextReq !== (existing.sandboxDirectNetRequireSig !== false)) sandboxPolicyChanged = true;
+        patch.sandboxDirectNetRequireSig = nextReq;
+      }
+    }
+
     const currentAcl = getAcl(id);
     const hasAclPatch =
       body.allowedGroupIds !== undefined ||
@@ -271,6 +299,18 @@ adminAppsRouter.put(
     }
 
     getDb().update(apps).set(patch).where(eq(apps.id, id)).run();
+    if (sandboxPolicyChanged) {
+      stopPersistentFor(id);
+      const evalRes = evaluateDirectNetPolicy(id);
+      audit(`${req.user!.kind}:${req.user!.id}`, req.clientIp ?? null, 'admin.app.sandbox_policy', {
+        id,
+        sandboxDirectNet: evalRes.configured,
+        sandboxDirectNetRequireSig: evalRes.requireSig,
+        effective: Boolean(evalRes.effective),
+        ...(evalRes.blockedReason ? { blockedReason: evalRes.blockedReason } : {}),
+        ...(evalRes.verifiedKeyId ? { verifiedKeyId: evalRes.verifiedKeyId } : {}),
+      });
+    }
     // ACL 受众更新：任一侧提交即生效，未提交的一侧保留现有值
     //（回归：PUT 曾从不写 ACL，restricted 收窄受众「保存成功」实际无效）
     if (hasAclPatch) {
@@ -427,6 +467,8 @@ adminAppsRouter.post(
           description: s.description,
         })),
         signature: sig.status,
+        signatureKeyId: sig.keyId ?? null,
+        signatureAllowDirectNet: Boolean(sig.allowDirectNet),
         /** 同名应用已存在：接入将作为版本更新（需归属者或管理员） */
         exists: Boolean(existing),
         existingKind: existing?.kind ?? null,

@@ -32,8 +32,8 @@ export interface AapConfig {
   gatewayPrefix: string | null;
   /** 额外监听的 Unix Socket 路径（FPK manifest 的 gatewaySocket=app.sock） */
   socketPath: string | null;
-  /** TCP 绑定地址；缺省全接口，FPK 形态绑 127.0.0.1——唯一对外入口收敛到统一网关 */
-  host: string | null;
+  /** TCP 绑定地址；默认 0.0.0.0（纯 IPv4，避免 Node.js 省略 host 隐式监听公网 IPv6 ::）；按需显式传 HOST=:: 开启双栈 */
+  host: string;
 
   trustProxy: boolean;
 
@@ -99,7 +99,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AapConfig {
     webDist: env.WEB_DIST ? path.resolve(env.WEB_DIST) : path.join(PKG_ROOT, '../web/dist'),
     gatewayPrefix: env.GATEWAY_PREFIX?.trim().replace(/\/+$/, '') || null,
     socketPath: env.SOCKET_PATH?.trim() || null,
-    host: env.HOST?.trim() || null,
+    host: env.HOST?.trim() || '0.0.0.0',
     trustProxy: asBool(env.TRUST_PROXY, false),
 
     sessionTtlSec: asInt(env.SESSION_TTL, 86400),

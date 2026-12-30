@@ -1,11 +1,13 @@
 ---
 name: app-develop-internal
 description: "涉及网关 / LLM 网关 / 沙箱 / 计费 / 账号安全的架构设计或 ADR 复核，或 .neon-aap 接口面（manifest / aap.*）契约变更时用。常规 bug 修复、UI/文案/测试改动不需要。"
-version: 2.4.0
+version: 2.4.1
 ---
 
 # ai-app-portal（AI应用门户）开发指南
 
+> v2.4.1 变更：应用商店安全复审加固——HTTP/HTTPS 默认纯 IPv4 监听（`HOST=0.0.0.0`），FPK 安装/配置向导新增默认关闭的 `wizard_enable_ipv6` 开关与公网暴露风险提示（ADR-8 更新）；原生/FPK 自包含 `bin/bwrap` + 端到端 Python 强隔离探针 + 普通用户 Python 包 Fail-Closed 门禁（`ALLOW_USER_PYTHON_UPLOAD` 默认关闭）；`runner.py` 堵死 `connect_ex`/`sendto`/`sendmsg` 并落地「Ed25519 可信签名公钥直连资格 × 单应用直连白名单 + 磁盘实时验签」双锁授权（`.neon-aap` manifest/`aap.*` 契约无变更）。
+>
 > v2.4.0 变更：对齐平台 v0.3 与 `app-develop.skill-v0.3.md`——补齐安全基线（`master.key` 防覆盖、审核解耦、空 `restricted` fail-closed、POST 登出、报价锁价）、无感渐进式自动信任与会话全生命周期联动、应用数据物理隔离/多版本快照回滚、`bubblewrap + prlimit` 沙箱隔离、SQLite 在线热备、内置 MCP Server（`/api/mcp` + `user_pats` + `/agent-publish`），以及飞牛 FPK 统一网关 + 独立端口双入口（ADR-8 更新）。
 >
 > v2.3.2 变更：触发描述收窄并更名 app-develop-internal（避免与包作者规范同名）；PRD 指针修正为仓库真实路径；§9.5 压缩为实现要点（细节归 docs/DEVELOPMENT.md §9 单一来源）；§十 状态快照校正（ed25519 免审、persistent WS 透传均已实装；易过期的测试计数移除）。
@@ -29,8 +31,8 @@ Neon 的 OSS 项目：自托管 AI 应用网关 + 门户，中文名「AI应用�
 | 4 | **单组织**，不做多租户/白标 |
 | 5 | **计费双线**：会员订阅（×应用可见性）+ token 充值（LLM 用量，池式扣减）；不做任意 SQL 级按量账单 |
 | 6 | **品牌全数据化**：logo/站名/主题/页脚/ICP+公安备案号组件；内置 ≥6 套主题（复用 fnos-dashboard 主题方法论） |
-| 7 | **分发两手抓**：飞牛 FPK = **原生形态**（载荷 `deploy/native` 自包含包 + `install_dep_apps=python312`，SQLite 内置，不用飞牛 database）+ Docker（非飞牛用户，DATABASE_URL/SQLite 均可） |
-| 8 | **飞牛 FPK 统一网关 + 独立端口双入口（v0.3 升级）**：桌面图标走飞牛统一网关同源 `iframe`（`gatewayPrefix=/app/ai-app-portal` + `gatewaySocket=app.sock` 0666，与飞牛桌面同源，天然兼容 `frame-ancestors 'self'`，服务端运行时注入 `window.__AAP_BASE__` 并按请求隔离 Cookie 路径）；同时保留独立 TCP 端口（`wizard_port` 默认 8080）供局域网/MCP/ACME 直连；全部业务鉴权仍走门户自有账号体系（**绝不消费 `X-Trim-*` 身份头**） |
+| 7 | **分发两手抓**：飞牛 FPK = **原生形态**（载荷 `deploy/native` 自包含包，含 Node 22 + 目标架构 `bin/bwrap` + `install_dep_apps=python312`，SQLite 内置，不用飞牛 database）+ Docker（非飞牛用户，DATABASE_URL/SQLite 均可） |
+| 8 | **飞牛 FPK 统一网关 + 默认纯 IPv4 端口双入口（v0.3.4 加固）**：桌面图标走飞牛统一网关同源 `iframe`（`gatewayPrefix=/app/ai-app-portal` + `gatewaySocket=app.sock` 0666，与飞牛桌面同源，天然兼容 `frame-ancestors 'self'`，服务端运行时注入 `window.__AAP_BASE__` 并按请求隔离 Cookie 路径）；独立 TCP 端口（`wizard_port` 默认 8080）与 HTTPS（8443）均默认仅绑纯 IPv4（`HOST=0.0.0.0`），不隐式暴露公网 IPv6 `[::]`，FPK `wizard/install` 与 `wizard/config` 提供默认关闭的 `wizard_enable_ipv6` 开关并明确提示公网暴露风险；全部业务鉴权仍走门户自有账号体系（**绝不消费 `X-Trim-*` 身份头**） |
 | 9 | **公用设施集中配置**：数据库（平台 DAL 统一访问，应用不直连）/ LLM 网关 / 反向代理，应用零配置受益 |
 | 10 | **管理面板体验是 P0 验收硬指标**（详见下文 E 要求） |
 | 11 | **首次初始化**：FPK 与 Docker 同流程 = 首启随机初始密码落数据目录 `app.log`（Docker 为容器日志 + data/ 一次性凭据文件）→ 登录强制改密。收敛到同一份 checklist；admin 强制 MFA 不可关 |
@@ -89,10 +91,10 @@ PoW 登录 proof-of-work、登录失败计数、IP 封禁（累犯时长倍增�
 
 - manifest 能力声明：`capabilities`（llm/db/storage）+ `network`（**出站域名白名单**）+ `runtime`（**invoked 按调用 | persistent 持久服务**）+ `env`（环境变量/机密声明，§9.5）。审核页照单审批；改白名单 = 重新审核
 - HTML 包：iframe sandbox + CSP，禁同源 cookie；门户 shell 嵌入
-- Python 包：**沙箱子进程**（CPU/内存受限；进程自身无网络）。invoked = 每请求新进程跑完即毁；persistent = 长驻进程声明路由前缀提供网页/HTTP API，**被 B 域反代纳管**（限流/审计/健康检查/崩溃重启/空闲回收照常），常驻内存上限更严
-- **网络出口 = 平台出站代理**：逐请求核对 manifest 域名白名单放行——**白名单执行点在代理不在沙箱**（防 DNS rebinding/直连 IP 绕过）
+- Python 包：**强隔离沙箱子进程**（Linux 通过 `bubblewrap + prlimit` 隔离 mount/PID/IPC/UTS/userns、`--cap-drop ALL`、`--new-session`，代码只读、仅可写自身 `appdata/<id>`，`app.db`/`master.key`/其他应用数据物理不可见；进程自身无任意网络）。**Fail-Closed 门禁**：端到端 `bwrap` 探针未通过前硬禁止普通用户上传（Web/MCP）或运行 Python 包；即便探针通过，`ALLOW_USER_PYTHON_UPLOAD` 亦默认关闭由管理员按需开启。invoked = 每请求新进程跑完即毁；persistent = 长驻进程声明路由前缀提供网页/HTTP API，**被 B 域反代纳管**（限流/审计/健康检查/崩溃重启/空闲回收照常），常驻内存上限更严
+- **网络出口 = 平台出站代理 + 可控双锁直连例外**：默认 `runner.py` 拦截全部 `connect`/`connect_ex`/`sendto`/`sendmsg`（无条件拒 Unix socket），常规出站走 `/api/aap/egress` 逐请求核对 manifest 域名白名单（防 DNS rebinding/直连 IP 绕过）；确需直连内网 TCP/WS 上游的桥接包仅管理员可配单应用 `sandboxDirectNet` 白名单，默认开启双锁（`sandboxDirectNetRequireSig=true`），须通过宿主机侧磁盘实时 Ed25519 验签且签名公钥具备 `trusted_signing_keys.allowDirectNet=true` 资格方由平台注入保留环境 `AAP_DIRECT_NET_ALLOW`，且文件系统全程保持 `bwrap` 隔离
 - **SDK 存根三件套**：`llm.chat()`（走 LLM 网关，计入调用者 token 池）；`db.*`（**每包独立 SQLite，支持包内完整 SQL**——execute/query + ? 占位参数；平台业务表与其他包物理隔离不可访问，容量限额）；`storage.*`（每包独立配额空间）
-- 生命周期：上传→校验→私有可用；公开须审核；版本更新=重新审核；ed25519 签名已实装（信任公钥命中免审，G4，工具 `packages/aap-sdk/sign-aap.mjs`）；举报/下架/全事件审计
+- 生命周期：上传→校验→私有可用；公开须审核；版本更新=重新审核；ed25519 签名已实装（信任公钥命中免审 + 可选 `allowDirectNet` 直连资格，G4，工具 `packages/aap-sdk/sign-aap.mjs`）；举报/下架/全事件审计
 - 第一版刻意收窄：不做跨包调用、任意 SQL；**pip 依赖 2026-09-22 起走声明制**（manifest.requirements，上传时 `pip install --only-binary=:all: --target .deps` 装入应用数据目录、沙箱 PYTHONPATH 前置、失败=上传被拒；PIP_INDEX_URL 设置支持镜像；native/FPK start.sh 启动自检补装预置 flask，docker 镜像本就预装 py3-flask）
 
 ## 七、管理面板体验（P0 验收硬指标）
@@ -102,7 +104,7 @@ office-tool 后台丑且交互差是已知痛点；新面板七条要求：① �
 
 ## 八、FPK 要点（文档镜像：github.com/ckcoding/fnnas-docs，每晚同步官方）
 
-统一网关（gatewayPrefix `/app/ai-app-portal` + gatewaySocket `app.sock` 0666，fnOS 桌面同源 `iframe` 内嵌打开，天然兼容 `frame-ancestors 'self'`，Cookie 隔离在 `/app/ai-app-portal`，裸入口自动 302 补尾斜杠，服务端运行时向 SPA `index.html` 注入 `window.__AAP_BASE__` 并从网关头解析客户端 IP/HTTPS）；同时保留独立 TCP 端口（`wizard_port` 默认 8080）双入口并存（局域网/MCP/ACME 直连）；全部业务鉴权走门户自有账号体系（不消费 `X-Trim-*` 身份头）。载荷 = `deploy/native` 自包含包（`install_dep_apps=python312`，`os_min_version=1.2.1200`）；细节见 `deploy/fpk/README.md`。
+统一网关（gatewayPrefix `/app/ai-app-portal` + gatewaySocket `app.sock` 0666，fnOS 桌面同源 `iframe` 内嵌打开，天然兼容 `frame-ancestors 'self'`，Cookie 隔离在 `/app/ai-app-portal`，裸入口自动 302 补尾斜杠，服务端运行时向 SPA `index.html` 注入 `window.__AAP_BASE__` 并从网关头解析客户端 IP/HTTPS）；同时保留独立 TCP 端口（`wizard_port` 默认 8080，默认纯 IPv4 `HOST=0.0.0.0` 不暴露公网 IPv6）双入口并存（局域网/MCP/ACME 直连），安装与配置向导提供默认关闭的 `wizard_enable_ipv6` 开关并明确提示公网暴露风险；全部业务鉴权走门户自有账号体系（不消费 `X-Trim-*` 身份头）。载荷 = `deploy/native` 自包含包（内置 Node 22 与目标架构 `bin/bwrap`，`install_dep_apps=python312`，`os_min_version=1.2.1200`）；细节见 `deploy/fpk/README.md`。
 
 ## 九、沙箱日志收口与调试沙箱（平台侧约定，v2.1 新增；与 app-develop 规范 v0.2 §3.5/§3.6/§七 配套）
 
@@ -146,7 +148,7 @@ office-tool 后台丑且交互差是已知痛点；新面板七条要求：① �
 表结构 / 配置 API / 管理入口 / egress 实现细节见 `docs/DEVELOPMENT.md` §9（单一来源，勿在此重复维护）。
 
 
-## 十、实现状态快照（v2.2，2026-09）
+## 十、实现状态快照（v2.4，2026-12）
 
 M1–M4 核心已交付；测试数与实装明细以 `docs/DEVELOPMENT.md` 为准（本节只记里程碑快照，不放易过期的用例计数）。
 
@@ -159,11 +161,12 @@ M1–M4 核心已交付；测试数与实装明细以 `docs/DEVELOPMENT.md` 为�
 - **管理后台体验（P）**：九个功能域选项卡（总览/站点设置/应用管理/用户与注册/安全/通知通道/证书/LLM 网关/运营）+ 左侧竖向首配向导（可收起，完成自动隐藏）；设置项控件化（choiceLabels 下拉/bool 开关/int 数字框/取色器/密码+审计查看）与 `exclusiveOf` 互斥渲染（SMTP vs Resend）；展示降噪（短标签+tooltip 收纳描述与配置键，仅 defaultsWork=false 显示「需配置」）；密钥查看端点 `GET /api/admin/secrets/:key`（记审计）
 - **LLM 凭据签发已收敛为自动**：包上传即自动签发运行时凭据（tokenEnc 加密保管，运行时按 appId 注入；未声明 llm 的包凭据仅服务 egress，LLM 调用被网关能力闸 403），管理端手动签发表单已移除，仅保留凭据列表与吊销；用户调额入口在运营面板
 - **更名记录**：X-Office-*→X-AAP-*；WEBUI_SIGN_SECRET→AAP_SIGN_SECRET（settings 表，首启随机/env 初值，管理端高级项可查看需审计）；邮件通道→通知通道；会员→功能订阅
-- **关键新增配置**：RATE_LLM_PER_MIN / TOPUP_TOKENS_PER_FEN / SHOW_TOPUP_PANEL / MFA_STEPUP_TTL / CODE_SEND_DAILY_LIMIT / DELETION_COOLDOWN_DAYS / APP_ALLOW_PUBLIC_UPSTREAM / ACME_* / HTTPS_REDIRECT / MAIL_PROVIDER / RESEND_*
+- **关键新增配置**：RATE_LLM_PER_MIN / TOPUP_TOKENS_PER_FEN / SHOW_TOPUP_PANEL / MFA_STEPUP_TTL / CODE_SEND_DAILY_LIMIT / DELETION_COOLDOWN_DAYS / APP_ALLOW_PUBLIC_UPSTREAM / ACME_* / HTTPS_REDIRECT / MAIL_PROVIDER / RESEND_* / ALLOW_USER_PYTHON_UPLOAD
 - **M4 已交付（G2–G5 核心）**：Python 沙箱运行时（runner + aap 对象 llm/db/storage/http/log；invoked stdin/stdout JSON + 30s 强杀；persistent 拉起+空闲 5 分钟回收+崩溃重启≤3 次+反代纳管）；出站唯一通道 = `/api/aap/egress`（manifest 白名单逐请求核验，IP/内网直连拒绝）；`/api/aap/llm/chat` 平台代理（签名归因到运行用户 + 能力声明校验）；审核流（用户上传默认私有→提交审核→管理员显式选择可见性通过/驳回带理由）；运行记录 `app_runs` + 审计
 - **v0.3 新版加固与生态闭环（2026-12，配套 `app-develop.skill-v0.3.md`）**：
   - **安全基线**：`master.key` 仅 `ENOENT` 原子创建、损坏/读取异常 fail-closed 拒启；`restricted` 空 ACL fail-closed（400 `ACL_EMPTY`）；审核通过与公开发布解耦；充值报价前后端统一与 `409 QUOTE_CHANGED` 锁价；移除 `GET /api/auth/logout` 防 Logout CSRF；Cookie `Secure` 协议自适应（局域网纯 HTTP 无 `Secure`）+ `gatewayPrefix` Path 隔离；LLM token 写库 60s 节流 + 审计真正异步让出事件循环。
   - **无感渐进式自动信任与会话生命周期**：`browser_trusts` + `aap_trust`（Path 锁 `/api/auth`，默认关闭 `AUTO_TRUST_ENABLED`）1d→7d→30d 阶梯信任与 15s 并发宽限期；MFA 待验证短会话（5min）+ 升格轮换 Token；步升隔离（自动恢复 `stepUpUntil = null`）；退出登录连根销毁信任 + 7 处凭据/角色变更全吊销 + WebSocket 实时断连；`?next=` 全链路安全回跳（`sanitizeNextPath`）；前端四态容错 + `BroadcastChannel` 同步；会话列表 UA 可读化 + 管理员强踢；可选 Passkey 首屏登录开关。
-  - **应用数据物理隔离与运维**：`data/appdata/<appId>/{app.sqlite,storage}` 与 `data/appsites/<appId>/{current,releases/<relId>}` 物理分离 + 存量平滑迁移 + 无版本号/重名兜底 + 全通道（管理/用户/MCP）独立 `.deps/` 依赖安装 + 已公开应用新版待审不停服 + 一键回滚；Linux `bubblewrap + prlimit` 文件系统与进程隔离（macOS/无 userns 优雅降级）；SQLite `VACUUM INTO` 在线一致性热备（后台面板 + `pnpm --filter @aap/server backup` CLI）。
+  - **应用数据物理隔离与运维**：`data/appdata/<appId>/{app.sqlite,storage}` 与 `data/appsites/<appId>/{current,releases/<relId>}` 物理分离 + 存量平滑迁移 + 无版本号/重名兜底 + 全通道（管理/用户/MCP）独立 `.deps/` 依赖安装 + 已公开应用新版待审不停服 + 一键回滚；SQLite `VACUUM INTO` 在线一致性热备（后台面板 + `pnpm --filter @aap/server backup` CLI）。
+  - **应用商店安全复审加固（v0.3.4）**：HTTP/HTTPS 默认纯 IPv4 监听（`HOST=0.0.0.0`）+ FPK 向导默认关闭的 `wizard_enable_ipv6` 开关与公网暴露风险提示；原生/FPK 自包含 `bin/bwrap` + 端到端 Python 强隔离探针 + 普通用户 Python 包 Fail-Closed 门禁（`ALLOW_USER_PYTHON_UPLOAD` 默认关闭，强隔离未生效时禁止开启）；`runner.py` 堵死 `connect_ex`/`sendto`/`sendmsg` + 「Ed25519 可信签名公钥 `allowDirectNet` × 单应用 `sandboxDirectNet` 白名单 + 磁盘实时验签」双锁授权（管理后台总览沙箱状态卡 + 安全页可信公钥管理 + 应用编辑页直连白名单面板）。
   - **内置 MCP Server（`/api/mcp`）**：Streamable HTTP JSON-RPC 2.0 + 步升签发 `user_pats`（`aap_pat_*`，最小作用域 `mcp:publish`），暴露 `get_portal_spec` / `validate_app_package` / `publish_app` / `list_my_apps` 4 工具与 `aap://docs/app-develop-skill` / `aap://portal/capabilities` 2 资源，配套 `/agent-publish` 前端专门页一键复制 MCP 配置与 Agent Prompt。
 - **ACME 已真实环境验证 ✅**：真实域名生产签发 → 8443 热启动 → HTTPS 受信；续期循环运行中。**待办（环境）**：OIDC 真实 IdP 联调；FPK 真机；E2 真人走查

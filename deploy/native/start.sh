@@ -5,11 +5,15 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 export NODE_ENV=production
+export HOST="${HOST:-0.0.0.0}"
 export PORT="${PORT:-8080}"
 export HTTPS_PORT="${HTTPS_PORT:-8443}"
 export DATA_DIR="${DATA_DIR:-$DIR/data}"
 export WEB_DIST="$DIR/public"
 export PYTHON_BIN="${PYTHON_BIN:-python3}"
+if [ -z "${BWRAP_BIN:-}" ] && [ -x "$DIR/bin/bwrap" ]; then
+  export BWRAP_BIN="$DIR/bin/bwrap"
+fi
 export PYTHONPATH="$DIR/aap-sdk"
 # 生产布局下源码相对路径解析不到 runner，必须显式指定（与 docker-compose.yml 一致）
 export AAP_RUNNER="$DIR/aap-sdk/aap_runtime/runner.py"

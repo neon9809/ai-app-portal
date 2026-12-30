@@ -73,6 +73,7 @@ beforeAll(async () => {
 
   const cfg = { ...loadConfig({}), webDist: null };
   server = http.createServer(createApp(cfg));
+  server.keepAliveTimeout = 0;
   server.on('upgrade', handleUpgrade);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;

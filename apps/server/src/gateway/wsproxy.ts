@@ -13,7 +13,7 @@ import { canAccess, findApp, getUrlSecret, type AppRow, type UrlSecret } from '.
 import { signIdentity } from './identity.js';
 import { allowRequest } from './limiter.js';
 import { loadSessionByToken } from '../lib/session.js';
-import { ensurePersistent, touchByPort } from '../lib/sandbox.js';
+import { canRunPythonApp, ensurePersistent, touchByPort } from '../lib/sandbox.js';
 import { manifestEntry } from './proxy.js';
 import { getSqlite } from '../db/index.js';
 import { config } from '../config/index.js';
@@ -133,6 +133,8 @@ async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Prom
   let forwardedPrefix: string | null = null;
 
   if (app.kind === 'package' && app.runtimeMode === 'persistent') {
+    const runGate = canRunPythonApp(app);
+    if (!runGate.ok) return reject(socket, 403, 'Forbidden');
     // G2 persistent：拉起长驻沙箱并把 WS 透传到沙箱端口；路径与 HTTP 反代（proxyToSandbox）
     // 同语义：剥 /app/<id> 前缀（沙箱路由挂根 @app.route("/")），raw 通道再剥 raw 段
     const sandboxPort = await ensurePersistent(app.id, manifestEntry(app), (aid, restarts) => {

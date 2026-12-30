@@ -63,16 +63,20 @@ node packages/aap-sdk/sign-aap.mjs verify dist/demo.neon-aap
 | `unsigned` | 包内无 signature.json | 与旧版行为一致 |
 | `invalid` | 签名/摘要不符（篡改、字段损坏） | **硬拒上传**（`PACKAGE_TAMPERED`） |
 
-状态落 `apps.signature_status`，可在「我的应用」「管理端审核列表」透出。
+状态落 `apps.signature_status`（命中信任公钥时同时落 `apps.signature_key_id` 与 `app_releases.signature_key_id`），可在「我的应用」「管理端应用管理/审核列表」透出。
 
-## 五、信任列表管理
+## 五、信任列表管理与直连网络双锁授权
 
-- 表 `trusted_signing_keys`（key_id 唯一；`builtin` 标记内置不可删）
-- 管理 API（管理员）：
+- 表 `trusted_signing_keys`（`key_id` 唯一；`builtin` 标记内置不可删；`allow_direct_net` 布尔值标记该签名者是否具备「可被管理员授予单应用直连网络白名单」的信任资格，普通新增公钥默认 `false`，内置官方公钥默认 `true`）
+- 管理 API（管理员，同步提供「管理后台 → 安全 → 可信包签名公钥」UI）：
   - `GET /api/admin/signing-keys`
-  - `POST /api/admin/signing-keys` `{ name, publicKey }`（base64 32 字节）
-  - `DELETE /api/admin/signing-keys/:id`（builtin 拒绝）
+  - `POST /api/admin/signing-keys` `{ name, publicKey, allowDirectNet? }`（base64 32 字节）
+  - `PUT /api/admin/signing-keys/:id` `{ allowDirectNet }`（切换直连授权资格，立刻重启所有 persistent 沙箱使策略生效）
+  - `DELETE /api/admin/signing-keys/:id`（builtin 拒绝；吊销时立刻重启所有 persistent 沙箱撤销直连权限）
 - **内置官方公钥**：部署时设环境变量
   `AAP_OFFICIAL_SIGN_PUBKEY=<base64 公钥>`（可选 `AAP_OFFICIAL_SIGNER_NAME`），
-  启动时自动种入并标记 builtin——官方包开箱免审
-- 验证边界：签名验证在服务端上传时进行；沙箱运行时不需要也不读取签名。
+  启动时自动种入并标记 builtin（`allow_direct_net = true`）——官方包开箱免审且可配合直连白名单授权
+- **双锁直连网络授权（用于内网桥接类可信 persistent 包）**：
+  - 沙箱 `runner.py` 拦截全部 `connect` / `connect_ex` / `sendto` / `sendmsg` 并无条件拒绝 Unix socket；
+  - 若可信应用确需直连本机/内网端口（例如 TCP/WebSocket 反代桥接，走 HTTP egress 代理无法承载原始 WS），管理员可在「管理后台 → 应用管理 → 编辑」配置单应用 `sandboxDirectNet` 白名单（`host:port` / `host:*` / `[ipv6]:port` / `*`），默认强制开启 `sandboxDirectNetRequireSig = true`；
+  - **运行时实时复验边界**：每次启动该应用沙箱前，平台在宿主机侧调用 `verifyDirectorySignature(currentCodeDir)`（自动排除运行期生成的 `.deps/` 与 `__pycache__/`）对磁盘真实代码目录重新验签，且复核签名 `key_id` 仍在信任列表中并已开启 `allowDirectNet`，两道锁同时满足才由平台注入保留环境变量 `AAP_DIRECT_NET_ALLOW`（包内 `manifest.env` 禁止声明 `AAP_*`）；文件被篡改、公钥被吊销或关闭资格时立即阻断。文件系统仍全程处于 `bwrap` 硬隔离之下。

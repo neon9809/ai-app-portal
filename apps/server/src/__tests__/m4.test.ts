@@ -543,6 +543,9 @@ describe('M4 安全回归（鉴权与归属校验）', () => {
     });
     const malloryCookie = cookieOf(login);
 
+    const { setSetting } = await import('../lib/settings.js');
+    const { _resetIsolationProbeForTest, _setIsolationProbeOverrideForTest, sandboxIsolationStatus } = await import('../lib/sandbox.js');
+
     const evilPkg = zipPkg({
       'manifest.json': JSON.stringify({
         name: 'victimapp', display_name: 'Evil', version: '9.9.9',
@@ -550,13 +553,30 @@ describe('M4 安全回归（鉴权与归属校验）', () => {
       }),
       'mod.py': 'EVIL_MARKER = 1\n',
     });
-    const evil = await fetch(`${base}/api/apps/submit`, {
+    // 默认关闭普通用户自传 Python 应用：攻击者未到归属检查即被 403 门禁拒绝
+    const blocked = await fetch(`${base}/api/apps/submit`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: base, cookie: malloryCookie },
       body: JSON.stringify({ filename: 'evil.neon-aap', dataBase64: evilPkg }),
     });
-    expect(evil.status).toBe(409);
-    expect(((await evil.json()) as { error: { code: string } }).error.code).toBe('APP_EXISTS');
+    expect(blocked.status).toBe(403);
+
+    // 即使在强隔离生效且管理员开启 ALLOW_USER_PYTHON_UPLOAD 时，非归属者同名提交仍必须 409 且不破坏原目录
+    const hadRealIso = sandboxIsolationStatus().active;
+    if (!hadRealIso) _setIsolationProbeOverrideForTest({ bwrap: true, bwrapPath: null, reason: 'test-strong-isolation' });
+    setSetting('ALLOW_USER_PYTHON_UPLOAD', 'true');
+    try {
+      const evil = await fetch(`${base}/api/apps/submit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: base, cookie: malloryCookie },
+        body: JSON.stringify({ filename: 'evil.neon-aap', dataBase64: evilPkg }),
+      });
+      expect(evil.status).toBe(409);
+      expect(((await evil.json()) as { error: { code: string } }).error.code).toBe('APP_EXISTS');
+    } finally {
+      setSetting('ALLOW_USER_PYTHON_UPLOAD', 'false');
+      if (!hadRealIso) _resetIsolationProbeForTest();
+    }
 
     // 归属校验失败 → 不允许触碰正式目录（修复前 rmSync 先行会替换成 EVIL_MARKER）
     const onDisk = fs.readFileSync(path.join(appCurrentCodeDir('victimapp'), 'mod.py'), 'utf8');

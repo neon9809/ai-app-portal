@@ -1,6 +1,6 @@
 # AI应用门户 — 原生运行包（无 Docker）
 
-自包含部署包：自带 glibc 版 Node 22 二进制与全部依赖（含按目标平台编译的
+自包含部署包：自带 glibc 版 Node 22 二进制、目标架构 `bin/bwrap`（bubblewrap 沙箱隔离）与全部依赖（含按目标平台编译的
 better-sqlite3），解压即跑，**不需要 Docker、不需要安装 Node**。
 唯一外部依赖是 `python3`（沙箱运行时；飞牛 fnOS / Debian 系系统自带）。
 
@@ -20,7 +20,7 @@ cd ai-app-portal-native_<版本>_linux_<arch>
 ADMIN_INITIAL_PASSWORD='你的初始密码' ./start.sh     # 前台启动，Ctrl-C 停止
 ```
 
-- 服务地址 `http://<主机>:8080`（`PORT` 可改；HTTPS 口 8443）
+- 服务地址 `http://<主机>:8080`（默认绑定纯 IPv4 `HOST=0.0.0.0`，不隐式监听公网 IPv6 `::`；如需双栈请显式传 `HOST=::`；`PORT` 可改，HTTPS 口 8443）
 - 数据目录默认在包内 `data/`（`DATA_DIR` 可改到独立数据盘）
 - 首次启动用 `ADMIN_INITIAL_PASSWORD` 设定管理员密码；不设则容器日志语义改为
   stdout 打印一次性凭据（首次登录后自动失效）
@@ -67,10 +67,9 @@ journalctl -u ai-app-portal -f        # 首次启动日志里有管理员凭据
 
 ## 安全基线（与 Docker 形态同一条红线）
 
-**开放注册 + 允许用户上传包的部署必须以非特权用户运行**（上面的
-`User=aap` 即此目的），并建议安装 `bubblewrap`（`sudo apt install bubblewrap`）：
-- 宿主机存在 `bubblewrap` 与 `prlimit` 时，沙箱在默认 `SANDBOX_BWRAP=auto` 下自动启用应用间挂载命名空间与 PID/内存/进程数隔离（代码目录只读，仅可写本应用的 `data/appdata/<appId>`，主库与 `master.key` 物理不可见）；
-- 若宿主机未装 `bubblewrap` 或内核禁用了 userns，自动优雅回退并收紧目录权限，此时由专用低权用户 `User=aap` 兜底（等价 Docker 的 `SANDBOX_UID/GID=10001`）。
+**推荐以非特权用户运行**（上面的 `User=aap`），并确认内核允许非特权 userns（原生包已自带 `bin/bwrap`，`start.sh` 自动注入 `BWRAP_BIN`）：
+- `bin/bwrap`（或宿主 `bwrap`）与 `prlimit` 通过端到端 Python 强隔离探针后，沙箱默认启用独立 mount / PID / IPC / UTS / userns 命名空间、`--cap-drop ALL`、`--new-session` 与内存/进程限额（代码目录只读，仅可写本应用的 `data/appdata/<appId>`，主库 `app.db`、`master.key` 与其他应用数据物理不可见）；
+- **Fail-Closed 门禁**：若内核禁用 userns 或强隔离探针未通过，平台硬禁止普通用户上传（网页/MCP）或运行任何 Python 包，且管理后台禁止开启 `ALLOW_USER_PYTHON_UPLOAD`；即便强隔离探针通过，该开关仍默认关闭，需管理员按需手动开启。
 
 ## 运维与已知差异（相对 Docker 形态）
 

@@ -8,6 +8,8 @@ import { createApp } from '../app.js';
 import { config } from '../config/index.js';
 import { _resetMasterKeyForTest, encryptSecret, initMasterKey } from '../lib/cryptoSecrets.js';
 import { hashPassword } from '../lib/passwords.js';
+import { setSetting } from '../lib/settings.js';
+import { _resetIsolationProbeForTest, _setIsolationProbeOverrideForTest, sandboxIsolationStatus } from '../lib/sandbox.js';
 
 let dir: string;
 let origDataDir: string;
@@ -114,6 +116,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   (config as { dataDir: string }).dataDir = origDataDir;
+  _resetIsolationProbeForTest();
   _resetMasterKeyForTest();
   teardownTestDb(dir);
 });
@@ -250,6 +253,28 @@ describe('Batch 4: MCP Server + PAT 步升签发 + Agent 直推发布闭环', ()
         content: `def handle(inp, aap):\n    return {"ver": "1.0.0", "echo": inp.get("text", "")}\n`,
       },
     ];
+
+    // 默认关闭普通用户自传 Python 应用：validate_app_package 与 publish_app 均应拦截
+    const deniedVal = await mcpCall(
+      alicePat,
+      'tools/call',
+      { name: 'validate_app_package', arguments: { files: appFilesV1 } },
+      70,
+    );
+    expect((deniedVal.body.result as { isError?: boolean }).isError).toBe(true);
+    const deniedPub = await mcpCall(
+      alicePat,
+      'tools/call',
+      { name: 'publish_app', arguments: { files: appFilesV1 } },
+      71,
+    );
+    expect((deniedPub.body.result as { isError?: boolean }).isError).toBe(true);
+
+    // 管理员在强隔离就绪前提下开启 ALLOW_USER_PYTHON_UPLOAD，普通用户方可经 MCP 直推 Python 包
+    if (!sandboxIsolationStatus().active) {
+      _setIsolationProbeOverrideForTest({ bwrap: true, bwrapPath: null, reason: 'test-strong-isolation' });
+    }
+    setSetting('ALLOW_USER_PYTHON_UPLOAD', 'true');
 
     const goodVal = await mcpCall(
       alicePat,

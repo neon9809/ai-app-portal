@@ -7,6 +7,8 @@
  * 信任语义：key_id 命中 trusted_signing_keys → verified（官方签名免审）。
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { getDb } from '../db/index.js';
 import { trustedSigningKeys } from '../db/schema.js';
@@ -29,6 +31,8 @@ export interface SignatureCheck {
   status: PackageSignatureStatus;
   keyId?: string;
   signerId?: string;
+  /** 仅当 status==='verified' 时有效：命中的信任公钥是否具备「直连网络白名单」授权资格 */
+  allowDirectNet?: boolean;
   reason?: string;
 }
 
@@ -93,7 +97,11 @@ export function checkPackageSignature(entries: ZipEntryLike[], sig: SignatureObj
   const r = verifyWithEmbeddedKey(entries, sig);
   if (!r.ok) return { status: 'invalid', reason: r.reason };
   const trusted = getDb()
-    .select({ id: trustedSigningKeys.id, name: trustedSigningKeys.name })
+    .select({
+      id: trustedSigningKeys.id,
+      name: trustedSigningKeys.name,
+      allowDirectNet: trustedSigningKeys.allowDirectNet,
+    })
     .from(trustedSigningKeys)
     .where(eq(trustedSigningKeys.keyId, r.keyId))
     .get();
@@ -101,5 +109,53 @@ export function checkPackageSignature(entries: ZipEntryLike[], sig: SignatureObj
     status: trusted ? 'verified' : 'untrusted',
     keyId: r.keyId,
     signerId: typeof sig.signer?.id === 'string' ? sig.signer.id : trusted?.name ?? '',
+    allowDirectNet: Boolean(trusted?.allowDirectNet),
   };
+}
+
+/** 平台在发布目录内额外写入的运行产物（不在原始包签名摘要内，验签时排除） */
+const RUNTIME_GENERATED_TOP_ENTRIES = new Set(['.deps', '.deps-requirements.txt', '__pycache__']);
+
+/**
+ * 对已落盘的应用当前版本目录执行实时 Ed25519 完整性与信任公钥复验：
+ * 用于授予「直连网络白名单」等高敏感运行时特权前的二次鉴权，
+ * 防止代码目录被篡改、上传未签名新版或信任公钥被吊销后继续保有特权。
+ */
+export function verifyDirectorySignature(codeDir: string): SignatureCheck {
+  if (!fs.existsSync(codeDir)) return { status: 'invalid', reason: '应用代码目录不存在' };
+  const sigFile = path.join(codeDir, 'signature.json');
+  if (!fs.existsSync(sigFile)) return { status: 'unsigned' };
+
+  let sig: SignatureObj;
+  try {
+    sig = JSON.parse(fs.readFileSync(sigFile, 'utf8')) as SignatureObj;
+  } catch {
+    return { status: 'invalid', reason: 'signature.json 解析失败' };
+  }
+
+  const entries: ZipEntryLike[] = [];
+  const walk = (dir: string, relPrefix: string): void => {
+    for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const name = dirent.name;
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      if (!relPrefix && (name === 'signature.json' || RUNTIME_GENERATED_TOP_ENTRIES.has(name))) continue;
+      if (name === '__pycache__' || name.endsWith('.pyc')) continue;
+      const full = path.join(dir, name);
+      if (dirent.isSymbolicLink()) {
+        throw new Error(`包目录内存在非法符号链接: ${rel}`);
+      }
+      if (dirent.isDirectory()) {
+        walk(full, rel);
+      } else if (dirent.isFile()) {
+        entries.push({ name: rel, content: fs.readFileSync(full) });
+      }
+    }
+  };
+
+  try {
+    walk(codeDir, '');
+  } catch (err) {
+    return { status: 'invalid', reason: err instanceof Error ? err.message : '读取代码目录失败' };
+  }
+  return checkPackageSignature(entries, sig);
 }

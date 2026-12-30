@@ -189,8 +189,15 @@ export function apply(): HttpsServer | null {
     }
   });
   httpsServer = server;
-  server.listen(listenPortOverride ?? config.httpsPort, () => {
-    console.log(`[tls] HTTPS 已启用: https://localhost:${config.httpsPort}（HTTPS_PORT 可覆盖）`);
+  const httpsPort = listenPortOverride ?? config.httpsPort;
+  const httpsListenOpts: { port: number; host: string; ipv6Only?: boolean } = {
+    port: httpsPort,
+    host: config.host,
+    ...(config.host === '::' ? { ipv6Only: false } : {}),
+  };
+  server.listen(httpsListenOpts, () => {
+    const displayHost = config.host.includes(':') ? `[${config.host}]` : config.host;
+    console.log(`[tls] HTTPS 已启用: https://${displayHost}:${httpsPort}（HTTPS_PORT 可覆盖）`);
     console.log(`[tls] 证书: ${info.subject}（剩余 ${info.daysRemaining} 天）`);
   });
   setSecureCookie(true); // SESSION_SECURE auto：HTTPS 启用后 cookie 自动 Secure

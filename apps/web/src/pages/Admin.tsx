@@ -48,6 +48,13 @@ import { DEFAULT_APP_GROUP_NAME, type PublicUser } from '@aap/shared';
 
 // ---------- 类型 ----------
 
+interface DirectNetStatus {
+  configured: string;
+  requireSig: boolean;
+  effective: string | null;
+  blockedReason: string | null;
+  verifiedKeyId: string | null;
+}
 interface AdminApp {
   id: string;
   name: string;
@@ -59,7 +66,13 @@ interface AdminApp {
   passUser: boolean;
   upstream: string;
   kind: 'upstream' | 'html' | 'package';
+  runtimeMode?: string | null;
   ownerUserId: number | null;
+  signatureStatus?: string | null;
+  signatureKeyId?: string | null;
+  sandboxDirectNet?: string;
+  sandboxDirectNetRequireSig?: boolean;
+  directNetStatus?: DirectNetStatus | null;
   hasUrlSecret: boolean;
   enabled: boolean;
   sort: number;
@@ -67,6 +80,15 @@ interface AdminApp {
   lastProbeAt: number | null;
   allowGroupIds: number[];
   allowUserIds: number[];
+}
+interface SigningKeyRow {
+  id: number;
+  keyId: string;
+  name: string;
+  publicKey: string;
+  builtin: boolean;
+  allowDirectNet: boolean;
+  createdAt: number;
 }
 interface AppGroupRow {
   id: number;
@@ -94,6 +116,19 @@ interface SettingRow {
   advanced: boolean;
   defaultsWork: boolean;
 }
+interface SandboxIsolationInfo {
+  mode: string;
+  level: 'strong' | 'uid_only' | 'none';
+  bwrap: boolean;
+  bwrapPath: string | null;
+  bwrapUnshareUser: boolean;
+  prlimit: boolean;
+  uidIsolated: boolean;
+  active: boolean;
+  userPythonUploadSetting: boolean;
+  userPythonAllowed: boolean;
+  reason: string;
+}
 interface Overview {
   checklist: {
     adminPasswordChanged: boolean;
@@ -107,6 +142,7 @@ interface Overview {
   liveSessions: number;
   releaseVersion?: string;
   uptimeSec?: number;
+  sandboxIsolation?: SandboxIsolationInfo;
 }
 interface AuditRow {
   id: number;
@@ -496,7 +532,37 @@ function OverviewTab({ onShowRail, onGoTab }: { onShowRail: () => void; onGoTab:
             </Descriptions.Item>
           </Descriptions>
         </Card>
+        <Card size="small">
+          <Descriptions column={1} size="small" title="Python 沙箱隔离">
+            <Descriptions.Item label="隔离等级">
+              {overview.data?.sandboxIsolation?.active ? (
+                <Tag color="green" bordered={false}>bwrap 强隔离</Tag>
+              ) : overview.data?.sandboxIsolation?.level === 'uid_only' ? (
+                <Tag color="orange" bordered={false}>仅 UID 降权</Tag>
+              ) : (
+                <Tag color="red" bordered={false}>未隔离</Tag>
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="普通用户自传">
+              {overview.data?.sandboxIsolation?.userPythonAllowed ? (
+                <Tag color="blue" bordered={false}>已开启</Tag>
+              ) : overview.data?.sandboxIsolation?.active ? (
+                <Tag bordered={false}>已关闭（默认）</Tag>
+              ) : (
+                <Tag color="red" bordered={false}>已锁定禁止</Tag>
+              )}
+            </Descriptions.Item>
+          </Descriptions>
+        </Card>
       </div>
+      {overview.data?.sandboxIsolation && !overview.data.sandboxIsolation.active ? (
+        <Alert
+          type="warning"
+          showIcon
+          message="当前环境未启用 Linux bubblewrap 强隔离，已自动锁定禁止普通用户上传/运行 Python 应用"
+          description={overview.data.sandboxIsolation.reason}
+        />
+      ) : null}
 
       {/* 快捷入口 */}
       <Card size="small" title="快捷操作">
@@ -695,6 +761,12 @@ function AppsTab(): ReactNode {
           ...(values.urlSecret ? { urlSecret: values.urlSecret } : {}),
           ...(editing.kind === 'upstream' ? { upstream: values.upstream } : {}),
           ...(editing.kind === 'html' && values.html !== undefined ? { html: String(values.html) } : {}),
+          ...(editing.kind === 'package'
+            ? {
+                sandboxDirectNet: String(values.sandboxDirectNet ?? ''),
+                sandboxDirectNetRequireSig: values.sandboxDirectNetRequireSig !== false,
+              }
+            : {}),
         },
       });
       message.success('已保存并生效');
@@ -788,6 +860,8 @@ function AppsTab(): ReactNode {
                         groupId: r.groupId ?? undefined,
                         allowedGroupIds: r.allowGroupIds,
                         allowedUserIds: r.allowUserIds,
+                        sandboxDirectNet: r.sandboxDirectNet ?? '',
+                        sandboxDirectNetRequireSig: r.sandboxDirectNetRequireSig !== false,
                         urlSecret: undefined,
                         html: undefined,
                       });
@@ -984,6 +1058,61 @@ function AppsTab(): ReactNode {
               >
                 <Input placeholder="token=xxx" />
               </Form.Item>
+              {editing?.kind === 'package' ? (
+                <Card
+                  size="small"
+                  title="沙箱直连网络授权（仅管理员可配）"
+                  style={{ marginBottom: 16 }}
+                  extra={
+                    editing.signatureStatus === 'verified' ? (
+                      <Tag color="green" bordered={false}>已验签</Tag>
+                    ) : editing.signatureStatus === 'untrusted' ? (
+                      <Tag color="orange" bordered={false}>未受信任签名</Tag>
+                    ) : (
+                      <Tag bordered={false}>未签名</Tag>
+                    )
+                  }
+                >
+                  {editing.signatureKeyId ? (
+                    <div style={{ fontSize: 12, marginBottom: 8, color: 'var(--aap-text-secondary)' }}>
+                      签名公钥：<Typography.Text code style={{ fontSize: 11 }}>{editing.signatureKeyId}</Typography.Text>
+                    </div>
+                  ) : null}
+                  {editing.directNetStatus?.blockedReason ? (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      style={{ marginBottom: 10 }}
+                      message="直连白名单当前未生效"
+                      description={editing.directNetStatus.blockedReason}
+                    />
+                  ) : editing.directNetStatus?.effective ? (
+                    <Alert
+                      type="success"
+                      showIcon
+                      style={{ marginBottom: 10 }}
+                      message={`已生效直连目标：${editing.directNetStatus.effective}`}
+                      description="应用仍运行在 bwrap 文件系统与 PID 硬隔离中，仅放行上述 TCP/WS 直连目标。"
+                    />
+                  ) : null}
+                  <Form.Item
+                    name="sandboxDirectNet"
+                    label="直连网络白名单（TCP/WS）"
+                    extra="逗号或换行分隔 host:port、host:* 或 *（如 127.0.0.1:8501、192.168.1.10:8501）；留空严禁直连（普通出站请走 aap.http.fetch）。保存后自动重启长驻进程。"
+                  >
+                    <Input.TextArea rows={2} placeholder="127.0.0.1:8501" style={{ fontFamily: 'monospace', fontSize: 12 }} />
+                  </Form.Item>
+                  <Form.Item
+                    name="sandboxDirectNetRequireSig"
+                    label="强制可信签名校验（双锁）"
+                    valuePropName="checked"
+                    style={{ marginBottom: 0 }}
+                    extra="推荐开启：仅当包代码目录实时通过 Ed25519 验签且签名公钥在「安全 → 信任签名公钥」中开启了直连资格时才放行；取消勾选将允许未签名包使用上述直连白名单。"
+                  >
+                    <Switch />
+                  </Form.Item>
+                </Card>
+              ) : null}
             </>
           ) : null}
 
@@ -1621,6 +1750,132 @@ function oidcCallbackUrl(): string {
   return `${window.location.origin}/api/auth/oidc/callback`;
 }
 
+function SigningKeysCard(): ReactNode {
+  const qc = useQueryClient();
+  const [form] = Form.useForm<{ name: string; publicKey: string; allowDirectNet?: boolean }>();
+  const [adding, setAdding] = useState(false);
+  const keysQ = useQuery({
+    queryKey: ['admin-signing-keys'],
+    queryFn: () => api<{ keys: SigningKeyRow[] }>('/api/admin/signing-keys'),
+  });
+
+  async function addKey(values: { name: string; publicKey: string; allowDirectNet?: boolean }): Promise<void> {
+    setAdding(true);
+    try {
+      const r = await api<{ keyId: string }>('/api/admin/signing-keys', {
+        method: 'POST',
+        json: {
+          name: values.name,
+          publicKey: values.publicKey.trim(),
+          allowDirectNet: values.allowDirectNet === true,
+        },
+      });
+      message.success(`已添加信任公钥：${r.keyId}`);
+      form.resetFields();
+      void qc.invalidateQueries({ queryKey: ['admin-signing-keys'] });
+      void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '添加失败');
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  async function toggleDirectNet(row: SigningKeyRow, allowDirectNet: boolean): Promise<void> {
+    try {
+      await api(`/api/admin/signing-keys/${row.id}`, { method: 'PUT', json: { allowDirectNet } });
+      message.success(allowDirectNet ? '已授予该公钥直连网络特权资格' : '已撤销该公钥直连网络特权资格并回收长驻进程');
+      void qc.invalidateQueries({ queryKey: ['admin-signing-keys'] });
+      void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '更新失败');
+    }
+  }
+
+  return (
+    <Card
+      size="small"
+      title="信任签名公钥（Ed25519 信任链）"
+      extra={<Button size="small" onClick={() => void qc.invalidateQueries({ queryKey: ['admin-signing-keys'] })}>刷新</Button>}
+    >
+      <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Alert
+          type="info"
+          showIcon
+          message="受信任公钥签名的 .neon-aap 包免人工审核；开启「允许直连网络资格」后，配合应用级白名单可为指定可信包放行 TCP/WS 直连。"
+        />
+        <Table<SigningKeyRow>
+          rowKey="id"
+          size="small"
+          pagination={false}
+          dataSource={keysQ.data?.keys ?? []}
+          columns={[
+            {
+              title: '署名',
+              render: (_, r) => (
+                <Space size={6}>
+                  <span>{r.name || '未命名'}</span>
+                  {r.builtin ? <Tag color="blue" bordered={false}>内置官方</Tag> : null}
+                </Space>
+              ),
+            },
+            {
+              title: 'Key ID',
+              render: (_, r) => <Typography.Text code style={{ fontSize: 11 }}>{r.keyId}</Typography.Text>,
+            },
+            {
+              title: '直连网络资格',
+              width: 140,
+              render: (_, r) => (
+                <Switch
+                  size="small"
+                  checked={r.allowDirectNet}
+                  onChange={(checked) => void toggleDirectNet(r, checked)}
+                />
+              ),
+            },
+            {
+              title: '操作',
+              width: 90,
+              render: (_, r) =>
+                r.builtin ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>内置保护</Typography.Text>
+                ) : (
+                  <Popconfirm
+                    title={`吊销信任公钥「${r.name || r.keyId}」？`}
+                    description="吊销后该公钥签名的包将失去免审与直连网络权限，并立即重启相关长驻进程。"
+                    onConfirm={async () => {
+                      await api(`/api/admin/signing-keys/${r.id}`, { method: 'DELETE' });
+                      message.success('已吊销公钥');
+                      void qc.invalidateQueries({ queryKey: ['admin-signing-keys'] });
+                      void qc.invalidateQueries({ queryKey: ['admin-apps'] });
+                    }}
+                  >
+                    <Button size="small" danger>吊销</Button>
+                  </Popconfirm>
+                ),
+            },
+          ]}
+        />
+        <Form form={form} layout="inline" onFinish={(v) => void addKey(v)} style={{ rowGap: 8 }}>
+          <Form.Item name="name" rules={[{ required: true, message: '填写署名' }]}>
+            <Input placeholder="发布者署名（如 internal-ops）" style={{ width: 190 }} />
+          </Form.Item>
+          <Form.Item name="publicKey" rules={[{ required: true, message: '填写 32B base64 公钥' }]}>
+            <Input placeholder="Ed25519 公钥（base64，32 字节）" style={{ width: 290, fontFamily: 'monospace', fontSize: 12 }} />
+          </Form.Item>
+          <Form.Item name="allowDirectNet" valuePropName="checked" initialValue={false}>
+            <Checkbox>允许授予直连网络权限</Checkbox>
+          </Form.Item>
+          <Form.Item>
+            <Button type="primary" htmlType="submit" loading={adding}>添加公钥</Button>
+          </Form.Item>
+        </Form>
+      </Space>
+    </Card>
+  );
+}
+
 function SecurityTab(): ReactNode {
   const qc = useQueryClient();
   const auditQ = useQuery({ queryKey: ['admin-audit'], queryFn: () => api<{ logs: AuditRow[] }>('/api/admin/audit?limit=200') });
@@ -1629,6 +1884,7 @@ function SecurityTab(): ReactNode {
       <Card size="small" title="安全策略">
         <SettingsForm groups={['安全与限流', '人机验证']} />
       </Card>
+      <SigningKeysCard />
       <Card size="small" title="OIDC 单点登录">
         <SettingsForm
           groups={['OIDC 单点登录']}

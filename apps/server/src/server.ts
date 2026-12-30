@@ -13,7 +13,7 @@ import { startHealthLoop, stopHealthLoop } from './gateway/health.js';
 import { startBillingLoop, stopBillingLoop } from './lib/billing.js';
 import { handleUpgrade } from './gateway/wsproxy.js';
 import * as tls from './gateway/tls.js';
-import { stopAllPersistent } from './lib/sandbox.js';
+import { sandboxIsolationStatus, stopAllPersistent } from './lib/sandbox.js';
 import { matchGatewayPrefix } from './lib/gatewayPrefix.js';
 import { ensureInitialAdmin, seedOfficialSigningKey } from './lib/bootstrap.js';
 import { initMasterKey } from './lib/cryptoSecrets.js';
@@ -40,6 +40,10 @@ async function main(): Promise<void> {
   }
   seedOfficialSigningKey(); // G4：AAP_OFFICIAL_SIGN_PUBKEY 提供时内置信任官方签名公钥
   await ensureInitialAdmin(); // F3：users 为空时创建初始管理员（Docker 首启打印密码 + 一次性凭据文件）
+  const iso = sandboxIsolationStatus();
+  console.log(
+    `[aap] sandbox isolation: level=${iso.level} bwrap=${iso.bwrap} prlimit=${iso.prlimit} userPythonAllowed=${iso.userPythonAllowed} (${iso.reason})`,
+  );
   startPurgeLoop();
   startHealthLoop();
   startBillingLoop();
@@ -86,8 +90,11 @@ async function main(): Promise<void> {
   tls.restore();
   tls.startRenewalLoop();
   let socketServer: http.Server | null = null;
-  const tcpListenOpts: { port: number; host?: string } = { port: config.port };
-  if (config.host) tcpListenOpts.host = config.host;
+  const tcpListenOpts: { port: number; host: string; ipv6Only?: boolean } = {
+    port: config.port,
+    host: config.host,
+    ...(config.host === '::' ? { ipv6Only: false } : {}),
+  };
 
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
@@ -103,7 +110,8 @@ async function main(): Promise<void> {
   });
 
   server.listen(tcpListenOpts, () => {
-    console.log(`[aap] AI应用门户 listening on http://${config.host ?? '0.0.0.0'}:${config.port}`);
+    const displayHost = config.host.includes(':') ? `[${config.host}]` : config.host;
+    console.log(`[aap] AI应用门户 listening on http://${displayHost}:${config.port}`);
     console.log(`[aap] data dir: ${config.dataDir}`);
 
     // 仅在 TCP 端口绑定成功后才创建 app.sock：这样端口冲突时不会留下半启动状态的 socket，
